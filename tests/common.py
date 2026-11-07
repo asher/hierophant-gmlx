@@ -27,6 +27,7 @@ MOE = ROOT / "models" / "stories15M_MOE-F16.gguf"
 MOE_Q8 = ROOT / "models" / "stories15M_MOE-Q8_0.gguf"
 FOREIGN_LORA = ROOT / "models" / "moe_shakespeare15M.gguf"
 TIED = ROOT / "models" / "SmolLM2-135M-Instruct-Q8_0.gguf"
+TIED_Q4 = ROOT / "models" / "SmolLM2-135M-Instruct-Q4_K_M.gguf"
 HARMFUL = DATA / "harmful-train.txt"
 HARMLESS = DATA / "harmless-train.txt"
 N_PROMPTS = 8
@@ -38,8 +39,9 @@ if BACKEND not in ("llama.cpp", "gmlx"):
     raise SystemExit(f"HIEROPHANT_BACKEND is {BACKEND!r}, not llama.cpp or gmlx")
 ON_GMLX = BACKEND == "gmlx"
 GMLX = (os.environ.get("HIEROPHANT_GMLX") or shutil.which("gmlx") or "") if ON_GMLX else ""
-served = unittest.skipIf(ON_GMLX and not GMLX, "no gmlx on PATH: install gmlx, or set HIEROPHANT_GMLX to one")
-needs_gmlx = unittest.skipUnless(GMLX, "runs with HIEROPHANT_BACKEND=gmlx")
+NO_GMLX = "no gmlx on PATH: install gmlx, or set HIEROPHANT_GMLX to one"
+served = unittest.skipIf(ON_GMLX and not GMLX, NO_GMLX)
+needs_gmlx = unittest.skipUnless(GMLX, NO_GMLX if ON_GMLX else "runs with HIEROPHANT_BACKEND=gmlx")
 # the model of the tests that judge replies: the stories15M models have no chat template, so gmlx
 # serve renders their prompts its own way and does not continue a reply for reply_logp
 REPLY_MODEL = TIED if ON_GMLX else MOE

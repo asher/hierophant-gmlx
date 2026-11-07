@@ -17,6 +17,7 @@ from common import (
     REPLY_MODEL,
     ROOT,
     TIED,
+    TIED_Q4,
     backend,
     capture,
     fake_openai,
@@ -465,9 +466,8 @@ class PooledSets(unittest.TestCase):
         self.assertFalse((d / "a.json").exists())
 
 
-# an adapter built on one quant and rebased onto another; smollm2 has one quant here, so under
-# gmlx it is rebased onto the model it was built on
-REBASE_FROM, REBASE_TO = (TIED, TIED) if ON_GMLX else (MOE, MOE_Q8)
+# an adapter built on one quant and rebased onto another; under gmlx on smollm2, from q8_0 to q4_k_m
+REBASE_FROM, REBASE_TO = (TIED, TIED_Q4) if ON_GMLX else (MOE, MOE_Q8)
 
 
 @served
@@ -490,7 +490,8 @@ class Rebased(unittest.TestCase):
 
 @served
 class JudgeAndSequenceKld(unittest.TestCase):
-    """a rank-2 adapter scored by the base model as judge, with llama-perplexity's kl over a text."""
+    """a rank-2 adapter scored by the base model as judge, with the backend's kl over a text
+    (llama-perplexity, or gmlx kld)."""
 
     @classmethod
     def setUpClass(cls):

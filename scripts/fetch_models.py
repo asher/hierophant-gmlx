@@ -11,12 +11,14 @@ CHUNK = 1 << 20
 
 STORIES = ("ggml-org/stories15M_MOE", "b6dd737497465570b5f5e962dbc9d9454ed1e0eb")
 
-# (repo, revision, file, sha256): a dense instruct model with tied embeddings,
-# a mixture-of-experts model with untied embeddings at f16 and q8_0, and a
-# lora for it that hierophant did not build.
+# (repo, revision, file, sha256): a dense instruct model with tied embeddings
+# at q8_0 and q4_k_m, a mixture-of-experts model with untied embeddings at f16
+# and q8_0, and a lora for it that hierophant did not build.
 MODELS = [
     ("bartowski/SmolLM2-135M-Instruct-GGUF", "09816acd5d99df7be770d85ea30822623dab342c",
      "SmolLM2-135M-Instruct-Q8_0.gguf", "5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83"),
+    ("bartowski/SmolLM2-135M-Instruct-GGUF", "09816acd5d99df7be770d85ea30822623dab342c",
+     "SmolLM2-135M-Instruct-Q4_K_M.gguf", "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d"),
     (*STORIES, "stories15M_MOE-F16.gguf", "1240dfc1957df9f3550dd6c1d9e64b466fc2f452d8bc34bd4e45e1a1e2ca6055"),
     (*STORIES, "stories15M_MOE-Q8_0.gguf", "c7aa6863f9a4b3cdf19716e2c95622dcbd3bd06989324bf1ac8e60486ef8e881"),
     (*STORIES, "moe_shakespeare15M.gguf", "d1e0617d7e10de960639d18a4620ec8c6bb56343f45692830d3634a1a3e1fe1a"),

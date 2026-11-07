@@ -193,15 +193,17 @@ scales together, so mixing them on one server costs throughput.
 
 ## run on gmlx
 
-on an apple silicon mac, [gmlx](https://github.com/asher/gmlx) can serve
-the model instead of llama-server. install it with homebrew, or with uv or
-pip:
+on an apple silicon mac with macos 26.2 or newer,
+[gmlx](https://github.com/asher/gmlx) can serve the model instead of
+llama-server. install it with homebrew:
 
 ```
 brew install asher/gmlx/gmlx
-uv tool install gmlx
-pip install gmlx
 ```
+
+without homebrew, install it with uv: `uv tool install gmlx`, after
+`brew install uv` if uv is missing. or, inside a venv
+(`python3 -m venv .venv; source .venv/bin/activate`), run `pip install gmlx`.
 
 then add `--backend gmlx` to auto, pipeline, eval, filter, search or
 translate, and `--gmlx PATH` if `gmlx` is not on your PATH:
@@ -529,7 +531,7 @@ other languages with `--judge`.
 ## test
 
 ```
-make test-e2e             # downloads two tiny pinned models into models/
+make test-e2e             # downloads small pinned models into models/
 HIEROPHANT_BACKEND=gmlx make test-e2e
 make precommit
 ```
