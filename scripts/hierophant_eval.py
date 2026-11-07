@@ -56,7 +56,7 @@ GMLX_MODEL = "base"  # the id of the one model in the config gmlx serve is start
 GMLX_TOP_K = 100  # the most top logprobs gmlx returns (its TOP_LOGPROBS_K ceiling)
 GMLX_STOP_GRACE = 60  # seconds gmlx serve has to exit on SIGTERM before it is killed
 GMLX_LOG_TAIL = 20  # lines of a failed gmlx serve's log quoted in the error
-TOKEN_ID = "token_id:"  # gmlx names each logprob token so with return_tokens_as_token_ids
+TOKEN_ID = "token_id:"  # how gmlx names each logprob token under return_tokens_as_token_ids
 # logprob requests sample greedily from the raw distribution: the reply prefix is the
 # model's own, whatever penalties a server would add from its defaults
 NEUTRAL_PENALTIES = {"repetition_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0}
@@ -443,9 +443,9 @@ class GmlxServer(Server):
         """"gmlx <version>"; a gmlx at --url has no version to ask for."""
         return "gmlx" if self.args.url else self.version()
 
-    def upgrade(self, why):
+    def upgrade(self, why, detail=""):
         where = f"the gmlx at {self.args.url}" if self.args.url else f"{self.version()} ({self.command})"
-        sys.exit(f"error: {where} {why}; upgrade gmlx")
+        sys.exit(f"error: {where} {why}; upgrade gmlx" + (f". its log ends:\n{detail}" if detail else ""))
 
     def launch(self, port):
         a = self.args
@@ -500,7 +500,7 @@ class GmlxServer(Server):
     def failed_start(self):
         tail = self.log_tail()
         if re.search(r"unknown keys? [^(]*\badapters\b", tail):
-            self.upgrade("does not take a text model's adapters list (the strict-key error above)\n" + tail)
+            self.upgrade("does not take a text model's adapters list", tail)
         where = self.args.server_log or "rerun with --server-log FILE to keep it"
         sys.exit(f"error: gmlx serve exited with {self.proc.returncode} ({where}):\n{tail}")
 
