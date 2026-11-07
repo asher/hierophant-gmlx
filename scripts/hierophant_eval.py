@@ -268,8 +268,10 @@ class Server:
             self.log.close()
 
     def body(self, messages, loras, think, **extra):
-        """loras is [(id, scale)]; adapters left out run at scale 0."""
+        """loras is [(id, scale)]; adapters left out run at scale 0. a trailing assistant
+        message is continued, which llama-server does unasked and gmlx when asked."""
         kwargs = getattr(self.args, "think_kwargs", None) if think else None
+        prefill = messages[-1]["role"] == "assistant"
         return {
             "messages": messages,
             "temperature": 0,
@@ -277,6 +279,7 @@ class Server:
             "cache_prompt": False,
             "lora": [{"id": i, "scale": s} for i, s in loras],
             "chat_template_kwargs": {"enable_thinking": think, **(kwargs or {})},
+            **({"continue_final_message": True, "add_generation_prompt": False} if prefill else {}),
             **({"model": self.args.url_model} if getattr(self.args, "url_model", "") else {}),
             **extra,
         }

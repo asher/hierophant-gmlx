@@ -180,6 +180,9 @@ class PrefillText(unittest.TestCase):
         prefix = server.prefix("x", OFF)
         self.assertEqual(server.prefix_logp("x", OFF, prefix), -1.0)
         self.assertEqual(self.prefills(requests), ["caf", "caf\u00e9 "])
+        continued = [b for b in requests if b["messages"][-1]["role"] == "assistant"]
+        self.assertTrue(all(b["continue_final_message"] and not b["add_generation_prompt"] for b in continued))
+        self.assertFalse(any("continue_final_message" in b for b in requests if b not in continued))
 
     def test_a_prefix_ending_inside_a_character_is_not_measured(self):
         from hierophant_eval import OFF
