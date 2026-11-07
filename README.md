@@ -191,6 +191,43 @@ a request's own `lora` list overrides the server's scales for that
 request. llama-server does not batch requests with different lora
 scales together, so mixing them on one server costs throughput.
 
+## run on gmlx
+
+on an apple silicon mac, [gmlx](https://github.com/asher/gmlx) can serve
+the model instead of llama-server. install it with homebrew, or with uv or
+pip:
+
+```
+brew install asher/gmlx/gmlx
+uv tool install gmlx
+pip install gmlx
+```
+
+then add `--backend gmlx` to auto, pipeline, eval, filter, search or
+translate, and `--gmlx PATH` if `gmlx` is not on your PATH:
+
+```
+scripts/hierophant_auto.py --progress --backend gmlx \
+    --hf-repo unsloth/Qwen3.5-9B-GGUF:Q4_K_M
+gmlx serve /path/to/Qwen3.5-9B-Q4_K_M.gguf \
+  --adapter lora/unsloth--Qwen3.5-9B-GGUF--Q4_K_M--gmlx/best.gguf:1
+```
+
+`best.txt` gives the exact `gmlx serve` line. under gmlx, the captures run
+through `gmlx capture` and the kl over a text through `gmlx kld`;
+`hierophant adapter` still builds every adapter. `-ngl` and `-c` do not
+apply, and `-np` only sets how many requests are in flight. a run's outputs
+belong to the backend that made them: the default output folder ends in
+`--gmlx`, the cache keys name the gmlx version, and a run started on one
+backend refuses to continue on the other. hierophant checks for each gmlx
+feature before it first uses it and says to upgrade gmlx when one is
+missing.
+
+reply log-probabilities past the first token need gmlx to continue an
+assistant reply, which it does only for chat templates it knows; for other
+models use `--logp-tokens 1`. gmlx takes expert lora only on the down
+projections, the only expert tensors hierophant edits.
+
 ## step by step
 
 the automated run is built from these commands, which can also be run by
@@ -493,5 +530,11 @@ other languages with `--judge`.
 
 ```
 make test-e2e             # downloads two tiny pinned models into models/
+HIEROPHANT_BACKEND=gmlx make test-e2e
 make precommit
 ```
+
+`HIEROPHANT_BACKEND=gmlx` runs the tests that serve a model on gmlx serve
+instead of llama-server, and adds the ones only gmlx has. they use the
+`gmlx` on PATH, or the command in `HIEROPHANT_GMLX`, and skip when there
+is none.

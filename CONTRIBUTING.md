@@ -3,6 +3,9 @@
 - `make` builds, `make test-e2e` runs the end-to-end tests, and `make
   precommit` runs ruff and clang-format. run `make format` to apply the c++
   style, which is llama.cpp's.
+- `HIEROPHANT_BACKEND=gmlx make test-e2e` runs the tests that serve a model on
+  gmlx serve (the `gmlx` on PATH, or `HIEROPHANT_GMLX`). a change to a script
+  that serves a model passes on both backends.
 - toolchain versions are pinned in `mise.toml`. the llama.cpp commit is pinned
   in `CMakeLists.txt`; bump it deliberately and rerun the e2e tests, because
   adapter layouts and the eval callback's tensor names are llama.cpp internals.
