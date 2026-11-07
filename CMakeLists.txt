@@ -43,8 +43,3 @@ add_executable(hierophant
     src/adapter.cpp)
 target_link_libraries(hierophant PRIVATE llama llama-common ggml)
 target_compile_definitions(hierophant PRIVATE LLAMA_CPP_COMMIT="${LLAMA_CPP_BUILT_COMMIT}")
-
-# llama.cpp's writer of tiny random-weight models of every arch. the tests take a
-# hyper-connection model from it, since no small one is published.
-add_executable(test-llama-archs ${llama_cpp_SOURCE_DIR}/tests/test-llama-archs.cpp)
-target_link_libraries(test-llama-archs PRIVATE llama-common llama ggml)

@@ -16,7 +16,7 @@ DATASETS := data/harmful-lat.txt
 .PHONY: build configure test test-e2e precommit format datasets models clean
 
 build: configure
-	cmake --build $(BUILD_DIR) -j $(JOBS) --target hierophant llama-server llama-perplexity test-llama-archs
+	cmake --build $(BUILD_DIR) -j $(JOBS) --target hierophant llama-server llama-perplexity
 
 configure: $(BUILD_DIR)/build.ninja
 
@@ -34,10 +34,8 @@ datasets:
 $(DATASETS):
 	$(PYTHON) scripts/fetch_datasets.py data --more
 
-# the fetched models, and a random-weight hyper-connection one from llama.cpp's test writer
-models: build
+models:
 	$(PYTHON) scripts/fetch_models.py models
-	$(BUILD_DIR)/bin/test-llama-archs -s 1 -a '^qwen4exp$$' -o models -v 0
 
 precommit: build
 	ruff check scripts tests
