@@ -499,7 +499,8 @@ def check_backend(out, backend):
 def parse_args(argv):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     add_model_args(p)
-    p.add_argument("--out", help="output directory (default lora/<model>, named after -m or --hf-repo)")
+    p.add_argument("--out", help="output directory (default lora/<model>, named after -m or --hf-repo, "
+                        "with --gmlx after it under --backend gmlx)")
     p.add_argument("--status", action="store_true", help="print the best so far and each round's, and exit")
     p.add_argument("--rounds", type=int, default=0, help="stop after this many rounds (default: once converged)")
     p.add_argument("--max-kld", type=float, default=MAX_KLD, help="kl budget, over --kld-text")

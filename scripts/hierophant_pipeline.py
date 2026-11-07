@@ -412,7 +412,8 @@ def default_out(args):
 def parse_args(argv):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     add_model_args(p)
-    p.add_argument("--out", help=f"output directory (default {OUT}/<model>, named after -m or --hf-repo)")
+    p.add_argument("--out", help=f"output directory (default {OUT}/<model>, named after -m or --hf-repo, "
+                        "with --gmlx after it under --backend gmlx)")
     p.add_argument("--name", default="hierophant", help="the final adapter is OUT/NAME.gguf")
     p.add_argument("--indices", required=True, help="direction indices to search, e.g. 32,33,34 or 32,32+20")
     p.add_argument("--ref", action="append", default=[], help="an adapter to compare against; repeatable")
