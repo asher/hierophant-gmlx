@@ -444,6 +444,13 @@ class CaptureOptions(unittest.TestCase):
         self.assertGreater(dot(r, refusal_direction(self.rows, 2)), 0.1)
         self.assertEqual(Reader(adapter).kv["hierophant.harmless_pcs"], N_PROMPTS - 1)
 
+    def test_a_prompt_over_the_context_size_is_an_error(self):
+        # -c 32 is under the 256 llama.cpp rounds the context up to
+        p = raw([HIEROPHANT, "capture", "-m", MOE, "--harmful", HARMFUL, "--harmless", HARMLESS, "-c", 32,
+                 "-o", self.dir / "x.gguf"])
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("more than the context size", p.stderr)
+
     def test_components_need_kept_rows(self):
         p = subprocess.run([str(HIEROPHANT), "adapter", "-m", str(MOE), "-d", str(self.last), "-o",
                             str(self.dir / "x.gguf"), "--direction-index", "2", "--harmless-pcs", "2"],

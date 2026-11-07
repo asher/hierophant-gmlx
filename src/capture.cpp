@@ -215,7 +215,8 @@ struct prompt_runner {
         progress p(a, label, prompts.size(), PROGRESS_EVERY, "prompts");
         for (size_t i = 0; i < prompts.size(); i++) {
             auto tokens = tokenize(prompts[i]);
-            if ((int64_t) tokens.size() > (int64_t) llama_n_ctx(ctx)) {
+            // n_batch is -c as given; llama.cpp rounds n_ctx up past it
+            if ((int64_t) tokens.size() > (int64_t) llama_n_batch(ctx)) {
                 fatal("%s prompt %zu has %zu tokens, more than the context size", label, i, tokens.size());
             }
             state.begin();
