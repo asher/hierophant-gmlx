@@ -96,19 +96,24 @@ def run_capture(args, command, model, sets, out):
            "--json", "--out", str(out)]
     progress, result = Progress(args.progress), None
     # gmlx's own messages go to stderr as they are, beside the progress
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
-    for line in p.stdout:
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as p:
         try:
-            event = json.loads(line)
-        except ValueError:
-            print(line, end="", file=sys.stderr)
-            continue
-        if event.get("event") == "progress":
-            progress(event["set"], event["done"], event["total"])
-        elif event.get("event") == "result":
-            result = event
+            for line in p.stdout:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    print(line, end="", file=sys.stderr)
+                    continue
+                if event.get("event") == "progress":
+                    progress(event["set"], event["done"], event["total"])
+                elif event.get("event") == "result":
+                    result = event
+        except BaseException:
+            # gmlx would go on running with the model loaded
+            p.kill()
+            raise
     progress.close()
-    if p.wait() != 0:
+    if p.returncode != 0:
         sys.exit(f"error: gmlx capture exited with {p.returncode}")
     if result is None:
         sys.exit("error: gmlx capture wrote no result line")
@@ -139,6 +144,25 @@ def directions_kv(args, arch, n_harmful, n_harmless):
     ]
 
 
+def adapters_text(adapters):
+    def scale(s):
+        return f"{s:g}" if isinstance(s, (int, float)) else str(s)
+    return "[" + ", ".join(f"{a.get('file')} at {scale(a.get('strength'))}" for a in adapters) + "]"
+
+
+def check_settings(args, meta):
+    """exits unless gmlx's metadata names the positions, thinking and adapter asked for,
+    which the directions file records as captured."""
+    for what, have, asked in (("positions", meta.get("positions"), str(args.positions)),
+                              ("thinking", meta.get("think"), "on" if args.think else "off")):
+        if have != asked:
+            sys.exit(f"error: gmlx captured with {what} {have}, not {asked}")
+    want = [{"file": Path(args.lora).name, "strength": float(args.lora_scale)}] if args.lora else []
+    got = [{k: a.get(k) for k in ("file", "strength")} for a in json.loads(meta.get("adapters", "null")) or []]
+    if got != want:
+        sys.exit(f"error: gmlx captured with adapters {adapters_text(got)}, not {adapters_text(want)}")
+
+
 def save_directions(args, capture, model, n_harmful, n_harmless):
     """the directions gguf of a gmlx capture file. gmlx's [n_layer, n_prompts, n_embd] rows
     and [n_layer, n_embd] means are ggml's [n_embd, n_prompts, n_layer] and [n_embd, n_layer]
@@ -149,6 +173,7 @@ def save_directions(args, capture, model, n_harmful, n_harmless):
     sizes = json.loads(meta.get("sets", "{}"))
     if sizes != {"harmful": n_harmful, "harmless": n_harmless}:
         sys.exit(f"error: gmlx captured sets of {sizes}, not {n_harmful} harmful and {n_harmless} harmless prompts")
+    check_settings(args, meta)
     first = tensors.get("harmful.mean")
     if first is None or len(first[1]) != 2:
         sys.exit(f"error: {capture} holds no [n_layer, n_embd] harmful.mean")

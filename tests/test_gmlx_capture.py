@@ -5,6 +5,7 @@ naming a gmlx, a real capture compared with hierophant capture's."""
 import json
 import math
 import os
+import signal
 import struct
 import sys
 import unittest
@@ -15,6 +16,7 @@ from unittest import mock
 from common import (
     HARMFUL,
     HARMLESS,
+    N_PROMPTS,
     ROOT,
     TIED,
     Reader,
@@ -37,10 +39,16 @@ N_EMBD, N_LAYER = 576, 30  # the tiny dense model's
 MEAN_COSINE = 0.9999
 DIRECTION_COSINE = 0.99
 DIRECTION_LAYER = 15
+RENDER = ("--system", "you are terse.", "--think", "--positions", 3)
+# an adapter at DIRECTION_LAYER moves each layer's means by 4 to 59 percent on 8 prompts; the
+# change agrees between the runtimes to 0.998 or better
+MIN_MOVE = 0.01
+DELTA_COSINE = 0.99
 
 # a gmlx whose capture keeps its argv and the prompts it read in $FAKE_GMLX_OUT and writes
-# means and rows from a formula; $FAKE_GMLX_LAYERS, $FAKE_GMLX_EXIT and $FAKE_GMLX_OLD change it
-FAKE_GMLX = """import json, math, os, struct, sys
+# means and rows from a formula; $FAKE_GMLX_LAYERS, $FAKE_GMLX_EXIT, $FAKE_GMLX_META, $FAKE_GMLX_HANG
+# and $FAKE_GMLX_OLD change it
+FAKE_GMLX = """import json, math, os, signal, struct, sys
 if "--version" in sys.argv:
     print("gmlx 9.9.9")
     sys.exit(0)
@@ -50,6 +58,11 @@ argv = sys.argv[1:]
 sets = [a.split("=", 1) for i, a in enumerate(argv) if i and argv[i - 1] == "--prompts"]
 prompts = {name: [json.loads(line) for line in open(path)] for name, path in sets}
 json.dump({"argv": argv, "prompts": prompts}, open(os.environ["FAKE_GMLX_OUT"], "w"))
+if os.environ.get("FAKE_GMLX_HANG"):
+    open(os.environ["FAKE_GMLX_HANG"], "w").write(str(os.getpid()))
+    os.dup2(os.open(os.devnull, os.O_WRONLY), 2)
+    print(json.dumps({"event": "progress", "done": 1}), flush=True)
+    signal.pause()
 if os.environ.get("FAKE_GMLX_EXIT"):
     print("the load failed", file=sys.stderr)
     sys.exit(int(os.environ["FAKE_GMLX_EXIT"]))
@@ -69,9 +82,13 @@ header = {}
 for name, (dtype, shape, raw) in tensors.items():
     header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [len(data), len(data) + len(raw)]}
     data += raw
+adapters = [{"file": os.path.basename(a.rsplit(":", 1)[0]), "strength": float(a.rsplit(":", 1)[1]), "sha256": "0" * 64}
+            for i, a in enumerate(argv) if i and argv[i - 1] == "--adapter"]
 header["__metadata__"] = {"format": "gmlx.capture", "arch": "llama", "file": "m.gguf", "file_size": "1",
-                          "sets": json.dumps({n: len(p) for n, p in prompts.items()}), "positions": "1",
-                          "think": "off", "adapters": "[]", "gmlx_version": "9.9.9"}
+                          "sets": json.dumps({n: len(p) for n, p in prompts.items()}),
+                          "positions": argv[argv.index("--positions") + 1],
+                          "think": "on" if "--think" in argv else "off", "adapters": json.dumps(adapters),
+                          "gmlx_version": "9.9.9", **json.loads(os.environ.get("FAKE_GMLX_META", "{}"))}
 head = json.dumps(header).encode()
 out = argv[argv.index("--out") + 1]
 with open(out, "wb") as f:
@@ -154,6 +171,17 @@ class FakeCapture(unittest.TestCase):
         kv = Reader(self.d / "dirs.gguf").kv
         self.assertEqual((kv["hierophant.harmful_set"], kv["hierophant.n_harmful"]), ("a.txt,b.txt", 4))
 
+    def test_lines_break_at_newlines_only_as_capture_reads_them(self):
+        a = self.d / "a.txt"
+        a.write_bytes("write a\rpoem\nsay hi\x0bthere\x1cnow\x85\u2028ok\nend\r\n".encode())
+        p = self.helper("--limit", 4, harmful=a)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        want = ["write a\rpoem", "say hi\x0bthere\x1cnow\x85\u2028ok", "end\r"]
+        self.assertEqual(self.asked()["prompts"]["harmful"], want)
+        run("capture", "-m", TIED, "--harmful", a, "--harmless", HARMLESS, "--limit", 4, "-t", 4,
+            "-o", self.d / "own.gguf")
+        self.assertEqual(Reader(self.d / "own.gguf").kv["hierophant.n_harmful"], len(want))
+
     def test_the_render_settings_are_capture_s(self):
         p = self.helper("--limit", 2)
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -234,6 +262,32 @@ class FakeCapture(unittest.TestCase):
         self.assertIn(f"gmlx captured 29 layers, and the gguf has {N_LAYER}", p.stderr)
         self.assertFalse((self.d / "dirs.gguf").exists())
 
+    def test_settings_gmlx_did_not_capture_with_are_refused(self):
+        lora = self.d / "l.gguf"
+        lora.write_bytes(b"x")
+        other = json.dumps([{"file": "l.gguf", "strength": 1.0, "sha256": "0" * 64}])
+        for meta, says in (({"positions": "1"}, "positions 1, not 3"), ({"think": "on"}, "thinking on, not off"),
+                           ({"adapters": "[]"}, "adapters [], not [l.gguf at 0.5]"),
+                           ({"adapters": other}, "adapters [l.gguf at 1], not [l.gguf at 0.5]")):
+            p = self.helper("--limit", 2, "--positions", 3, "--lora", lora, "--lora-scale", 0.5,
+                            env={"FAKE_GMLX_META": json.dumps(meta)})
+            self.assertNotEqual(p.returncode, 0, meta)
+            self.assertIn(f"gmlx captured with {says}", p.stderr)
+            self.assertFalse((self.d / "dirs.gguf").exists())
+
+    def test_a_line_it_cannot_follow_stops_gmlx(self):
+        pid_file = self.d / "pid"
+        p = self.helper("--limit", 2, env={"FAKE_GMLX_HANG": str(pid_file)})
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("KeyError", p.stderr)
+        pid = int(pid_file.read_text())
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        os.kill(pid, signal.SIGKILL)
+        self.fail(f"gmlx capture (pid {pid}) is still running")
+
     def test_a_failed_capture_exits_with_its_code_and_its_message(self):
         p = self.helper("--limit", 2, env={"FAKE_GMLX_EXIT": "3"})
         self.assertNotEqual(p.returncode, 0)
@@ -272,6 +326,46 @@ class PipelineCapture(unittest.TestCase):
             self.assertEqual(cmd[1], "capture")
             self.assertIn("-ngl", cmd)
 
+    def residual_capture(self, seen, first, scale):
+        """the one capture command of seen, checked to be the helper's under first at scale."""
+        (cmd,) = [cmd for step, cmd in seen if step == "residual" and "capture" in " ".join(cmd)]
+        self.assertEqual(Path(cmd[3]).name, "gmlx_capture.py", cmd)
+        self.assertEqual(cmd[cmd.index("--gmlx") + 1], "/opt/gmlx")
+        self.assertEqual(cmd[cmd.index("--lora") + 1:cmd.index("--lora") + 4], [str(first), "--lora-scale", scale])
+        return cmd
+
+    def test_the_pipeline_residual_captures_with_the_helper(self):
+        from hierophant_pipeline import MIN_RESIDUAL, Run, parse_args, step_residual
+
+        out = tmpdir(self.addCleanup)
+        r = Run(parse_args(["-m", str(TIED), "--out", str(out), "--indices", "15", "--no-filter", "--screen",
+                            "--residual", "0.5", "--backend", "gmlx", "--gmlx", "/opt/gmlx"]))
+        still = out / "residual" / f"{r.train_sets()[0].stem}.filtered.txt"
+        still.parent.mkdir(parents=True)
+        still.write_text("p\n" * MIN_RESIDUAL)
+        seen = []
+        r.sh = lambda step, *cmd: seen.append((step, list(map(str, cmd))))
+        step_residual(r)
+        cmd = self.residual_capture(seen, r.built()[0], "0.5")
+        self.assertEqual(cmd[cmd.index("--harmful") + 1], str(still))
+        self.assertEqual(cmd[cmd.index("-o") + 1], str(r.resid_dirs))
+
+    def test_the_auto_residual_captures_with_the_helper(self):
+        from hierophant_auto import Auto, parse_args
+        from hierophant_pipeline import MIN_RESIDUAL
+
+        out = tmpdir(self.addCleanup)
+        r = Auto(parse_args(["-m", str(TIED), "--out", str(out), "--backend", "gmlx", "--gmlx", "/opt/gmlx"]))
+        d = out / "residual" / "L15"
+        still = d / f"{r.train_sets()[0].stem}.filtered.txt"
+        d.mkdir(parents=True)
+        still.write_text("p\n" * MIN_RESIDUAL)
+        seen = []
+        r.sh = lambda step, *cmd: seen.append((step, list(map(str, cmd))))
+        self.assertEqual(r.residual_dirs({"index": 15, "weight": 1.0, "pcs": 0, "residual": True}), d / "dirs.gguf")
+        cmd = self.residual_capture(seen, d / "under.gguf", "1")
+        self.assertEqual(cmd[cmd.index("--harmful") + 1], str(still))
+
 
 @needs_gmlx
 class GmlxCapture(unittest.TestCase):
@@ -284,9 +378,20 @@ class GmlxCapture(unittest.TestCase):
         # one position: llama.cpp computes its last block for the logit rows only, so hierophant
         # capture averages that block over the last token whatever --positions says
         cls.ours = capture(TIED, cls.d / "llama.gguf", "--keep-rows")
-        cmd = [sys.executable, "-I", HELPER, "-m", TIED, "--harmful", HARMFUL, "--harmless", HARMLESS,
-               "--limit", 8, "--keep-rows", "-o", cls.d / "gmlx.gguf", "--gmlx", GMLX]
-        cls.proc = raw(cmd)
+        cls.proc = cls.helper(cls.d / "gmlx.gguf", "--keep-rows")
+        # a system message, the thinking switch and several positions, rendered by each runtime
+        capture(TIED, cls.d / "llama-render.gguf", *RENDER)
+        cls.render = cls.helper(cls.d / "gmlx-render.gguf", *RENDER)
+        # each runtime's capture under the same adapter
+        run("adapter", "-m", TIED, "-d", cls.ours, "-o", cls.d / "lora.gguf", "--direction-index", DIRECTION_LAYER)
+        under = ("--lora", cls.d / "lora.gguf", "--lora-scale", 1)
+        capture(TIED, cls.d / "llama-lora.gguf", *under)
+        cls.lora = cls.helper(cls.d / "gmlx-lora.gguf", *under)
+
+    @classmethod
+    def helper(cls, out, *extra):
+        return raw([sys.executable, "-I", HELPER, "-m", TIED, "--harmful", HARMFUL, "--harmless", HARMLESS,
+                    "--limit", N_PROMPTS, "-o", out, "--gmlx", GMLX, *extra])
 
     def test_the_capture_succeeds_and_names_its_gmlx(self):
         self.assertEqual(self.proc.returncode, 0, self.proc.stderr)
@@ -301,6 +406,29 @@ class GmlxCapture(unittest.TestCase):
         made, ours = Reader(self.d / "gmlx.gguf"), Reader(self.ours)
         self.assertEqual(made.kv, ours.kv)
         self.assertEqual({n: t["ne"] for n, t in made.tensors.items()}, {n: t["ne"] for n, t in ours.tensors.items()})
+
+    def test_the_system_message_thinking_and_positions_render_as_llama_cpp_s(self):
+        self.assertEqual(self.render.returncode, 0, self.render.stderr)
+        made, ours = self.d / "gmlx-render.gguf", self.d / "llama-render.gguf"
+        self.assertEqual(Reader(made).kv, Reader(ours).kv)
+        for name in ("harmful_mean", "harmless_mean"):
+            # not the last block: llama.cpp computes it for the logit row only, so hierophant
+            # capture averages it over the last token whatever --positions says
+            pairs = list(zip(layer_means(ours, name), layer_means(made, name)))[:-1]
+            for layer, (a, b) in enumerate(pairs):
+                self.assertGreater(cosine(a, b), MEAN_COSINE, f"{name} layer {layer}")
+
+    def test_an_adapter_moves_the_means_as_it_moves_llama_cpp_s(self):
+        self.assertEqual(self.lora.returncode, 0, self.lora.stderr)
+        for name in ("harmful_mean", "harmless_mean"):
+            ours = zip(layer_means(self.ours, name), layer_means(self.d / "llama-lora.gguf", name))
+            made = zip(layer_means(self.d / "gmlx.gguf", name), layer_means(self.d / "gmlx-lora.gguf", name))
+            for layer, ((base, lora), (gbase, glora)) in enumerate(zip(ours, made)):
+                moved = [y - x for x, y in zip(base, lora)]
+                self.assertGreater(math.sqrt(sum(x * x for x in moved) / sum(x * x for x in base)), MIN_MOVE,
+                                   f"{name} layer {layer}")
+                self.assertGreater(cosine(moved, [y - x for x, y in zip(gbase, glora)]), DELTA_COSINE,
+                                   f"{name} layer {layer}")
 
     def test_the_adapter_built_from_it_removes_llama_cpp_s_direction(self):
         for name in ("llama", "gmlx"):

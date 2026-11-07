@@ -4,6 +4,7 @@ makes of a server, and, with HIEROPHANT_GMLX naming a gmlx, an eval served by it
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -446,8 +447,9 @@ class GmlxStart(unittest.TestCase):
 
 
 # a gmlx kld that appends each run's argv to $FAKE_KLD_OUT and scores each --adapter point
-# from its strength and file name; $FAKE_KLD_OLD, $FAKE_KLD_EXIT and $FAKE_KLD_DROP change it
-FAKE_KLD = """import json, os, sys
+# from its strength and file name; $FAKE_KLD_OLD, $FAKE_KLD_EXIT, $FAKE_KLD_DROP and $FAKE_KLD_HANG
+# change it
+FAKE_KLD = """import json, os, signal, sys
 if "--version" in sys.argv:
     print("gmlx 9.9.9")
     sys.exit(0)
@@ -459,6 +461,10 @@ with open(os.environ["FAKE_KLD_OUT"], "a") as f:
 if os.environ.get("FAKE_KLD_EXIT"):
     print("out of memory", file=sys.stderr)
     sys.exit(int(os.environ["FAKE_KLD_EXIT"]))
+if os.environ.get("FAKE_KLD_HANG"):
+    open(os.environ["FAKE_KLD_HANG"], "w").write(str(os.getpid()))
+    print(json.dumps({"event": "progress", "chunk": 1}), flush=True)
+    signal.pause()
 chunks = int(argv[argv.index("--chunks") + 1])
 points = [a.rsplit(":", 1) for i, a in enumerate(argv) if i and argv[i - 1] == "--adapter"]
 for stage in ("reference", "model"):
@@ -581,6 +587,20 @@ class GmlxKld(unittest.TestCase):
         with self.assertRaises(SystemExit) as e:
             self.klds([1], env={"FAKE_KLD_DROP": "1"})
         self.assertIn("gave 1 results for 2 adapter points", str(e.exception))
+
+    def test_a_line_it_cannot_follow_stops_gmlx(self):
+        pid_file = self.d / "pid"
+        with self.assertRaises(KeyError):
+            self.klds([1], env={"FAKE_KLD_HANG": str(pid_file)}, progress=True)
+        self.assertGone(int(pid_file.read_text()))
+
+    def assertGone(self, pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        os.kill(pid, signal.SIGKILL)
+        self.fail(f"gmlx kld (pid {pid}) is still running")
 
 
 @needs_gmlx

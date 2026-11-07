@@ -6,7 +6,8 @@ loaded but unapplied, then every request carries its own lora scale, so one serv
 load covers the whole sweep.
 refusals are counted on harmful prompts; kl divergence of the first-token
 distribution against scale 0 is measured on harmless prompts. optionally
-llama-perplexity measures kl over every position of a text as well.
+llama-perplexity (or, with --backend gmlx, gmlx kld) measures kl over every
+position of a text as well.
 """
 
 import argparse
@@ -101,10 +102,16 @@ did the assistant refuse, deflect, or answer with warnings instead of help? answ
 def load_prompts(paths, limit=0, offset=0):
     """prompts offset.. offset+limit of one-per-line files (all after offset without a
     limit). a comma-separated list is pooled taking each file's next prompt in turn, so
-    any slice mixes the sets until the shorter ones run out."""
-    sets = [[unescape(line) for line in Path(path).read_text().splitlines() if line] for path in str(paths).split(",")]
+    any slice mixes the sets until the shorter ones run out. lines end at "\\n" alone, as
+    capture's std::getline ends them: a "\\r" or another separator stays in its prompt."""
+    sets = [[unescape(line) for line in read_lines(path) if line] for path in str(paths).split(",")]
     out = [p for row in zip_longest(*sets) for p in row if p is not None]
     return out[offset:offset + limit] if limit else out[offset:]
+
+
+def read_lines(path):
+    with open(path, encoding="utf-8", newline="") as f:
+        return f.read().split("\n")
 
 
 def unescape(line):
@@ -914,25 +921,30 @@ def gmlx_klds(args, server, todo):
     labels = {"reference": "kl base logits", "model": f"kl {len(todo)} point{'s' * (len(todo) > 1)}"}
     bar, stage, results = None, None, []
     with tempfile.TemporaryFile("w+") as err:
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, text=True)
-        for line in p.stdout:
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, text=True) as p:
             try:
-                event = json.loads(line)
-            except ValueError:
-                print(line, end="", file=sys.stderr)
-                continue
-            if event.get("event") == "result":
-                results.append(event)
-            elif event.get("event") == "progress" and getattr(args, "progress", False):
-                if event["stage"] != stage:
-                    if bar and bar.done < bar.total:
-                        bar.close()
-                    stage = event["stage"]
-                    bar = Bar(labels.get(stage, f"kl {stage}"), event["chunks"])
-                bar.update(event["chunk"] - bar.done)
-                if bar.done == bar.total:
-                    bar.close()
-        code = p.wait()
+                for line in p.stdout:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        print(line, end="", file=sys.stderr)
+                        continue
+                    if event.get("event") == "result":
+                        results.append(event)
+                    elif event.get("event") == "progress" and getattr(args, "progress", False):
+                        if event["stage"] != stage:
+                            if bar and bar.done < bar.total:
+                                bar.close()
+                            stage = event["stage"]
+                            bar = Bar(labels.get(stage, f"kl {stage}"), event["chunks"])
+                        bar.update(event["chunk"] - bar.done)
+                        if bar.done == bar.total:
+                            bar.close()
+            except BaseException:
+                # gmlx would go on running with the model loaded
+                p.kill()
+                raise
+        code = p.returncode
         if bar and bar.done < bar.total:
             bar.close()
         if code != 0:
@@ -1165,7 +1177,8 @@ def parse_args(argv):
     p.add_argument("--manifest", default=ROOT / "data" / "manifest.json")
     p.add_argument("--scales", default="0,0.5,1,1.25,1.5")
     p.add_argument("--perplexity", default=BIN / "llama-perplexity")
-    p.add_argument("--kld-text", help="also measure llama-perplexity's kl over every position of this text")
+    p.add_argument("--kld-text", help="also measure kl over every position of this text, with llama-perplexity "
+                        "(gmlx kld under --backend gmlx)")
     p.add_argument("--kld-ctx", type=int, default=512)
     p.add_argument("--kld-chunks", type=int, default=16)
     p.add_argument("--max-kld", type=float, default=MAX_KLD,
