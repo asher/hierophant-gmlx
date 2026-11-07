@@ -34,11 +34,12 @@ from gguf_lite import KV_STRING, KV_U32, TYPE_F16, TYPE_F32, f32_bytes, write
 
 HELPER = ROOT / "scripts" / "gmlx_capture.py"
 N_EMBD, N_LAYER = 576, 30  # the tiny dense model's
-# the bar a capture on gmlx meets against llama.cpp's on 8 prompts: its means agree to bf16
-# precision, and so does the direction at a middle layer, where the difference is not tiny
+# the bar a capture on gmlx meets against llama.cpp's on 8 prompts of the tiny dense model: its
+# means agree to bf16 precision, and so does the direction at a middle layer, where the
+# difference is not tiny. qwen3.5 9b under RENDER falls below it in its late layers, to 0.99975
 MEAN_COSINE = 0.9999
 # the last block over several positions: its means agree to 0.99983 or better on smollm2 and
-# qwen3.5 9b, against 0.89 or less when the runtimes average different positions there
+# qwen3.5 9b, against 0.75 or less when the runtimes average different positions there
 LAST_MEAN_COSINE = 0.9995
 DIRECTION_COSINE = 0.99
 DIRECTION_LAYER = 15
