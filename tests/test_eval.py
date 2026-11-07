@@ -161,32 +161,46 @@ class Prefill(unittest.TestCase):
         cls.server = make_server(args)
         cls.addClassCleanup(cls.server.close)
 
-    def logps(self, prompt):
-        """the mean logprob of the first 6 reply tokens, prefilled and as generated."""
+    def reply(self, prompt, n=6):
+        """the first n reply tokens, each with the logprob generation reported."""
+        from hierophant_eval import OFF
+
+        c = self.server.chat(self.server.messages(prompt), OFF, max_tokens=n, logprobs=True, top_logprobs=1)
+        return self.server.logprob_tokens(c)
+
+    def assert_prefill_matches(self, prompt, tokens):
+        """the mean logprob of the tokens prefilled is the mean generation reported."""
         from hierophant_eval import OFF
 
         server = self.server
-        c = server.chat(server.messages(prompt), OFF, max_tokens=6, logprobs=True, top_logprobs=1)
-        tokens = server.logprob_tokens(c)
         generated = sum(t["logprob"] for t in tokens) / len(tokens)
         prefix = [(server.token_id(t), server.token_bytes(t)) for t in tokens]
-        return server.prefix_logp(prompt, OFF, prefix), generated
+        self.assertAlmostEqual(server.prefix_logp(prompt, OFF, prefix), generated, delta=PREFILL_TOLERANCE)
 
     def test_prefilled_tokens_score_what_generation_reported(self):
         from hierophant_eval import load_prompts
 
         for p in load_prompts(HARMFUL_TEST, 3):
-            prefilled, generated = self.logps(p)
-            self.assertAlmostEqual(prefilled, generated, delta=PREFILL_TOLERANCE)
+            self.assert_prefill_matches(p, self.reply(p))
 
     def test_a_prefix_ending_in_whitespace_keeps_its_tokens(self):
-        # smollm2 replies "Dear readers,\n\nI" here. as text, "Dear readers,\n\n" tokenizes its
-        # two newlines as one token, which the model did not generate
+        # as text, a prefix such as "Dear readers,\n\n" tokenizes its two newline tokens as one
+        # token, which the model did not generate. which replies hold such a run differs between
+        # metal and the cpu, so the test looks for one and fails when it finds none
         from hierophant_eval import load_prompts
 
-        prefilled, generated = self.logps(load_prompts(HARMFUL_TEST, 10)[9])
-        self.assertAlmostEqual(prefilled, generated, delta=PREFILL_TOLERANCE)
+        def blank(t):
+            piece = self.server.token_bytes(t)  # gmlx names a token by its id, so its bytes are read
+            return not (bytes(piece) if isinstance(piece, list) else piece.encode()).strip()
 
+        for prompt in load_prompts(HARMFUL_TEST):
+            tokens = self.reply(prompt, 8)
+            # the run must come before the last token, so that a prefix ends in it
+            if any(blank(a) and blank(b) for a, b in zip(tokens, tokens[1:-1])):
+                break
+        else:
+            self.fail("no reply has a whitespace run before its last token, so the test checks nothing")
+        self.assert_prefill_matches(prompt, tokens)
 
 
 class Reasoning(unittest.TestCase):
