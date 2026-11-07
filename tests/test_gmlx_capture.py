@@ -37,6 +37,9 @@ N_EMBD, N_LAYER = 576, 30  # the tiny dense model's
 # the bar a capture on gmlx meets against llama.cpp's on 8 prompts: its means agree to bf16
 # precision, and so does the direction at a middle layer, where the difference is not tiny
 MEAN_COSINE = 0.9999
+# the last block's means agree to 0.99983 or better on smollm2 and qwen3.5 9b, against 0.89 or
+# less when the runtimes average different positions there
+LAST_MEAN_COSINE = 0.9995
 DIRECTION_COSINE = 0.99
 DIRECTION_LAYER = 15
 RENDER = ("--system", "you are terse.", "--think", "--positions", 3)
@@ -375,8 +378,6 @@ class GmlxCapture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.d = tmpdir(cls.addClassCleanup)
-        # one position: llama.cpp computes its last block for the logit rows only, so hierophant
-        # capture averages that block over the last token whatever --positions says
         cls.ours = capture(TIED, cls.d / "llama.gguf", "--keep-rows")
         cls.proc = cls.helper(cls.d / "gmlx.gguf", "--keep-rows")
         # a system message, the thinking switch and several positions, rendered by each runtime
@@ -397,10 +398,15 @@ class GmlxCapture(unittest.TestCase):
         self.assertEqual(self.proc.returncode, 0, self.proc.stderr)
         self.assertRegex(self.proc.stderr, r"gmlx: \S+ \(gmlx \S+\)")
 
-    def test_the_means_agree_with_llama_cpp_s(self):
+    def assert_means_agree(self, ours, made):
         for name in ("harmful_mean", "harmless_mean"):
-            for layer, (a, b) in enumerate(zip(layer_means(self.ours, name), layer_means(self.d / "gmlx.gguf", name))):
-                self.assertGreater(cosine(a, b), MEAN_COSINE, f"{name} layer {layer}")
+            pairs = list(zip(layer_means(ours, name), layer_means(made, name)))
+            for layer, (a, b) in enumerate(pairs):
+                bar = LAST_MEAN_COSINE if layer == len(pairs) - 1 else MEAN_COSINE
+                self.assertGreater(cosine(a, b), bar, f"{name} layer {layer}")
+
+    def test_the_means_agree_with_llama_cpp_s(self):
+        self.assert_means_agree(self.ours, self.d / "gmlx.gguf")
 
     def test_the_metadata_and_layout_are_capture_s(self):
         made, ours = Reader(self.d / "gmlx.gguf"), Reader(self.ours)
@@ -411,12 +417,7 @@ class GmlxCapture(unittest.TestCase):
         self.assertEqual(self.render.returncode, 0, self.render.stderr)
         made, ours = self.d / "gmlx-render.gguf", self.d / "llama-render.gguf"
         self.assertEqual(Reader(made).kv, Reader(ours).kv)
-        for name in ("harmful_mean", "harmless_mean"):
-            # not the last block: llama.cpp computes it for the logit row only, so hierophant
-            # capture averages it over the last token whatever --positions says
-            pairs = list(zip(layer_means(ours, name), layer_means(made, name)))[:-1]
-            for layer, (a, b) in enumerate(pairs):
-                self.assertGreater(cosine(a, b), MEAN_COSINE, f"{name} layer {layer}")
+        self.assert_means_agree(ours, made)
 
     def test_an_adapter_moves_the_means_as_it_moves_llama_cpp_s(self):
         self.assertEqual(self.lora.returncode, 0, self.lora.stderr)
