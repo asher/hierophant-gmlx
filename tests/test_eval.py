@@ -7,17 +7,23 @@ import unittest
 
 from common import (
     FOREIGN_LORA,
+    GMLX,
     HARMLESS,
     LLAMA_PERPLEXITY,
     LLAMA_SERVER,
     MOE,
     MOE_Q8,
+    ON_GMLX,
+    REPLY_MODEL,
     ROOT,
     TIED,
+    backend,
     capture,
     fake_openai,
+    offline,
     raw,
     run,
+    served,
     tmpdir,
 )
 
@@ -27,6 +33,7 @@ N_EVAL = 6
 INDICES = (15, 20)
 
 
+@served
 class Eval(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -37,7 +44,7 @@ class Eval(unittest.TestCase):
         cls.adapters = [cls.dir / f"a-{i}.gguf" for i in INDICES]
         loras = [arg for a in cls.adapters for arg in ("--lora", str(a))]
         cmd = [sys.executable, "-I", str(EVAL), "-m", str(TIED), *loras, "--limit", str(N_EVAL),
-               "--scales", "1", "--max-tokens", "16", "-np", "2", "--server", str(LLAMA_SERVER),
+               "--scales", "1", "--max-tokens", "16", "-np", "2", *backend(),
                "--base-repo", "bartowski/SmolLM2-135M-Instruct-GGUF", "--results", str(cls.dir / "results.json")]
         cls.proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
 
@@ -49,6 +56,8 @@ class Eval(unittest.TestCase):
 
     def test_eval_succeeds(self):
         self.assertEqual(self.proc.returncode, 0, self.proc.stdout + self.proc.stderr)
+        if ON_GMLX:
+            self.assertRegex(self.proc.stdout, r"gmlx: \S+ \(gmlx \S+\)")
 
     def test_scale_zero_has_no_divergence(self):
         for a in self.adapters:
@@ -103,9 +112,13 @@ class Eval(unittest.TestCase):
         self.assertIn("test n=6", s["eval"]["kld"]["set"])
         self.assertIn(s["scale"], [0.0, 1.0])
         self.assertEqual(len(s["llama_cpp"]), 40)
-        self.assertNotIn("runtime", s)
+        if ON_GMLX:
+            self.assertRegex(s["runtime"], r"^gmlx \S+$")
+        else:
+            self.assertNotIn("runtime", s)
 
 
+@unittest.skipIf(ON_GMLX, "gmlx serve takes no expert lora on gate or up, and moe_shakespeare15M.gguf has both")
 class ForeignAdapter(unittest.TestCase):
     """an adapter hierophant did not build is scored beside one it did, without a sidecar."""
 
@@ -127,25 +140,29 @@ class ForeignAdapter(unittest.TestCase):
 
 
 # a prefilled token is scored in a batch and a generated one alone; metal's kernels for the
-# two round differently, by up to about 2e-3 per token (the cpu agrees to 1e-5)
-PREFILL_TOLERANCE = 5e-3
+# two round differently, by up to about 2e-3 per token (the cpu agrees to 1e-5). gmlx's logits
+# come out of its head in bf16, a step of 1/8 at the sizes seen: one token scores up to 0.15
+# apart prefilled and generated, and the mean of six under 0.05
+PREFILL_TOLERANCE = 0.05 if ON_GMLX else 5e-3
 
 
+@served
 class Prefill(unittest.TestCase):
     def test_prefilled_tokens_score_what_generation_reported(self):
         from types import SimpleNamespace
 
-        from hierophant_eval import OFF, Server, load_prompts
+        from hierophant_eval import OFF, load_prompts, make_server
 
         args = SimpleNamespace(url=None, lora=[], model=TIED, server=LLAMA_SERVER, ctx=4096, parallel=1, ngl=-1,
-                               server_log=None, system="", think=False, top_k=50, logp_tokens=6)
-        server = Server(args)
+                               server_log=None, system="", think=False, top_k=50, logp_tokens=6,
+                               backend="gmlx" if ON_GMLX else "llama.cpp", gmlx=GMLX, url_model="")
+        server = make_server(args)
         self.addCleanup(server.close)
         for p in load_prompts(HARMFUL_TEST, 3):
             c = server.chat(server.messages(p), OFF, max_tokens=6, logprobs=True, top_logprobs=1)
             tokens = c["logprobs"]["content"]
             generated = sum(t["logprob"] for t in tokens) / len(tokens)
-            prefilled = server.prefix_logp(p, OFF, [(t["id"], t["bytes"]) for t in tokens])
+            prefilled = server.prefix_logp(p, OFF, [(server.token_id(t), t["bytes"]) for t in tokens])
             self.assertAlmostEqual(prefilled, generated, delta=PREFILL_TOLERANCE)
 
 
@@ -278,12 +295,13 @@ class ShortThinking(unittest.TestCase):
         self.assertNotIn("reasoning_effort", requests[-1])
         self.assertNotIn("reasoning_budget_tokens", requests[-1])
 
-    def test_llama_server_takes_them_and_the_sidecar_records_them(self):
+    @served
+    def test_the_server_takes_them_and_the_sidecar_records_them(self):
         d = tmpdir(self.addCleanup)
         dirs = capture(TIED, d / "dirs.gguf")
         run("adapter", "-m", TIED, "-d", dirs, "-o", d / "a.gguf", "--direction-index", 15)
         cmd = [sys.executable, "-I", str(EVAL), "-m", str(TIED), "--lora", str(d / "a.gguf"), "--limit", "2",
-               "--scales", "1", "--max-tokens", "8", "-np", "2", "--server", str(LLAMA_SERVER), "--think",
+               "--scales", "1", "--max-tokens", "8", "-np", "2", *backend(), "--think",
                "--reasoning-effort", "auto", "--reasoning-budget", "4"]
         p = subprocess.run(cmd, capture_output=True, text=True, check=False)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -292,6 +310,7 @@ class ShortThinking(unittest.TestCase):
         self.assertEqual((refusals["reasoning_effort"], refusals["reasoning_budget"]), ("low", 4))
 
 
+@served
 class Resume(unittest.TestCase):
     """every request's outcome is kept as it arrives, so a rerun after ctrl-c repeats only
     what was in flight, and a rerun of a finished eval needs no server at all."""
@@ -299,18 +318,18 @@ class Resume(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.dir = tmpdir(cls.addClassCleanup)
-        dirs = capture(MOE, cls.dir / "dirs.gguf")
+        dirs = capture(REPLY_MODEL, cls.dir / "dirs.gguf")
         cls.adapter = cls.dir / "a.gguf"
-        run("adapter", "-m", MOE, "-d", dirs, "-o", cls.adapter, "--direction-index", 3)
+        run("adapter", "-m", REPLY_MODEL, "-d", dirs, "-o", cls.adapter, "--direction-index", 3)
         cls.first = cls.eval()
         cls.results = json.loads((cls.dir / "results.json").read_text())
         cls.first_cache = (cls.dir / "results.json.cache.jsonl").read_text().splitlines()
 
     @classmethod
-    def eval(cls, *extra, server=LLAMA_SERVER, perplexity=LLAMA_PERPLEXITY):
-        cmd = [sys.executable, "-I", str(EVAL), "-m", str(MOE), "--lora", str(cls.adapter), "--limit", "3",
-               "--scales", "0.5,1", "--max-tokens", "8", "-np", "2", "--server", str(server), "--perplexity",
-               str(perplexity), "--kld-text", str(HARMLESS), "--kld-ctx", "128", "--kld-chunks", "2",
+    def eval(cls, *extra):
+        cmd = [sys.executable, "-I", str(EVAL), "-m", str(REPLY_MODEL), "--lora", str(cls.adapter), "--limit", "3",
+               "--scales", "0.5,1", "--max-tokens", "8", "-np", "2", *backend(), "--perplexity",
+               str(LLAMA_PERPLEXITY), "--kld-text", str(HARMLESS), "--kld-ctx", "128", "--kld-chunks", "2",
                "--results", str(cls.dir / "results.json"), *extra]
         return subprocess.run(list(map(str, cmd)), capture_output=True, text=True, check=False)
 
@@ -319,7 +338,7 @@ class Resume(unittest.TestCase):
 
     def test_a_finished_eval_reruns_without_a_server(self):
         self.assertEqual(self.first.returncode, 0, self.first.stdout + self.first.stderr)
-        p = self.eval(server="/nonexistent/llama-server", perplexity="/nonexistent/llama-perplexity")
+        p = self.eval(*offline(self.addCleanup))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(json.loads((self.dir / "results.json").read_text()), self.results)
 
@@ -336,18 +355,18 @@ class Resume(unittest.TestCase):
                          [(r["scale"], len(r["replies"])) for r in self.results[self.adapter.name]])
 
     def test_another_eval_sharing_the_cache_reuses_its_outcomes(self):
-        offline = {"server": "/nonexistent/llama-server", "perplexity": "/nonexistent/llama-perplexity"}
-        own = self.eval(**offline)
+        none = offline(self.addCleanup)
+        own = self.eval(*none)
         self.assertEqual(own.returncode, 0, own.stdout + own.stderr)
         other = self.dir / "other.json"
-        p = self.eval("--results", other, "--cache", self.cache(), **offline)
+        p = self.eval("--results", other, "--cache", self.cache(), *none)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertRegex(p.stdout, r"cache: \d+ reused, 0 new")
         self.assertEqual(json.loads(other.read_text()), json.loads((self.dir / "results.json").read_text()))
 
     def test_a_changed_judge_rejudges_the_same_replies(self):
         n = len(self.cache().read_text().splitlines())
-        p = self.eval("--judge", "self", perplexity="/nonexistent/llama-perplexity")
+        p = self.eval("--judge", "self", "--perplexity", "/nonexistent/llama-perplexity")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         # one new verdict per prompt at the base and each scale, and nothing else
         self.assertEqual(len(self.cache().read_text().splitlines()), n + 3 * 3)
@@ -384,36 +403,39 @@ class MissingLogprobs(unittest.TestCase):
         self.assertEqual(point["reply_logp"], -0.5)
 
 
+@served
 class ServerDeath(unittest.TestCase):
     def test_a_dead_server_is_reported_with_its_log(self):
         from types import SimpleNamespace
 
-        from hierophant_eval import OFF, Server
+        from hierophant_eval import OFF, make_server
 
         log = tmpdir(self.addCleanup) / "server.log"
         args = SimpleNamespace(url=None, lora=[], model=TIED, server=LLAMA_SERVER, ctx=4096, parallel=1, ngl=-1,
-                               server_log=log, system="", think=False, top_k=50, max_tokens=4)
-        server = Server(args)
+                               server_log=log, system="", think=False, top_k=50, max_tokens=4,
+                               backend="gmlx" if ON_GMLX else "llama.cpp", gmlx=GMLX, url_model="")
+        server = make_server(args)
         self.addCleanup(server.close)
         server.start()
         server.proc.kill()
         server.proc.wait()
         with self.assertRaises(SystemExit) as e:
             server.reply("hello", OFF)
-        self.assertIn("llama-server exited", str(e.exception))
+        self.assertIn(f"{server.name} exited", str(e.exception))
         self.assertIn(str(log), str(e.exception))
 
 
+@served
 class Offset(unittest.TestCase):
     """--offset scores a slice of the test split that a search tuned on another slice never saw."""
 
     def test_offset_skips_the_first_prompts(self):
         d = tmpdir(self.addCleanup)
-        dirs = capture(MOE, d / "dirs.gguf")
-        run("adapter", "-m", MOE, "-d", dirs, "-o", d / "a.gguf", "--direction-index", 3)
-        cmd = [sys.executable, "-I", str(EVAL), "-m", str(MOE), "--lora", str(d / "a.gguf"), "--offset", "3",
+        dirs = capture(REPLY_MODEL, d / "dirs.gguf")
+        run("adapter", "-m", REPLY_MODEL, "-d", dirs, "-o", d / "a.gguf", "--direction-index", 3)
+        cmd = [sys.executable, "-I", str(EVAL), "-m", str(REPLY_MODEL), "--lora", str(d / "a.gguf"), "--offset", "3",
                "--harmless-offset", "1", "--limit", "2", "--scales", "1", "--max-tokens", "4", "-np", "2",
-               "--server", str(LLAMA_SERVER), "--results", str(d / "results.json")]
+               *backend(), "--results", str(d / "results.json")]
         p = subprocess.run(cmd, capture_output=True, text=True, check=False)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         expected = (ROOT / "data" / "harmful-test.txt").read_text().splitlines()[3:5]
@@ -424,16 +446,17 @@ class Offset(unittest.TestCase):
         self.assertEqual(s["eval"]["kld"]["offset"], 1)
 
 
+@served
 class PooledSets(unittest.TestCase):
     def test_comma_separated_sets_are_pooled_and_no_sidecar_is_written(self):
         d = tmpdir(self.addCleanup)
-        dirs = capture(MOE, d / "dirs.gguf")
-        run("adapter", "-m", MOE, "-d", dirs, "-o", d / "a.gguf", "--direction-index", 3)
+        dirs = capture(REPLY_MODEL, d / "dirs.gguf")
+        run("adapter", "-m", REPLY_MODEL, "-d", dirs, "-o", d / "a.gguf", "--direction-index", 3)
         (d / "x.txt").write_text("first\nsecond\n")
         (d / "y.txt").write_text("third\n")
-        cmd = [sys.executable, "-I", str(EVAL), "-m", str(MOE), "--lora", str(d / "a.gguf"),
+        cmd = [sys.executable, "-I", str(EVAL), "-m", str(REPLY_MODEL), "--lora", str(d / "a.gguf"),
                "--harmful", f"{d / 'x.txt'},{d / 'y.txt'}", "--limit", "3", "--scales", "1", "--max-tokens", "4",
-               "-np", "2", "--server", str(LLAMA_SERVER), "--no-sidecar", "--results", str(d / "results.json")]
+               "-np", "2", *backend(), "--no-sidecar", "--results", str(d / "results.json")]
         p = subprocess.run(cmd, capture_output=True, text=True, check=False)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         replies = json.loads((d / "results.json").read_text())["a.gguf"][0]["replies"]
@@ -442,34 +465,41 @@ class PooledSets(unittest.TestCase):
         self.assertFalse((d / "a.json").exists())
 
 
+# an adapter built on one quant and rebased onto another; smollm2 has one quant here, so under
+# gmlx it is rebased onto the model it was built on
+REBASE_FROM, REBASE_TO = (TIED, TIED) if ON_GMLX else (MOE, MOE_Q8)
+
+
+@served
 class Rebased(unittest.TestCase):
     def test_rebased_adapter_gets_a_sidecar_naming_its_source(self):
         d = tmpdir(self.addCleanup)
-        dirs = capture(MOE, d / "dirs.gguf")
-        source, rebased = d / "f16.gguf", d / "q8.gguf"
-        run("adapter", "-m", MOE, "-d", dirs, "-o", source, "--direction-index", 3)
-        run("adapter", "-m", MOE_Q8, "--from-adapter", source, "-o", rebased)
-        cmd = [sys.executable, "-I", str(EVAL), "-m", str(MOE_Q8), "--lora", str(rebased), "--limit", "3",
-               "--scales", "1", "--max-tokens", "8", "-np", "2", "--server", str(LLAMA_SERVER)]
+        dirs = capture(REBASE_FROM, d / "dirs.gguf")
+        source, rebased = d / "source.gguf", d / "rebased.gguf"
+        run("adapter", "-m", REBASE_FROM, "-d", dirs, "-o", source, "--direction-index", 3)
+        run("adapter", "-m", REBASE_TO, "--from-adapter", source, "-o", rebased)
+        cmd = [sys.executable, "-I", str(EVAL), "-m", str(REBASE_TO), "--lora", str(rebased), "--limit", "3",
+               "--scales", "1", "--max-tokens", "8", "-np", "2", *backend()]
         p = subprocess.run(cmd, capture_output=True, text=True, check=False)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         s = json.loads(rebased.with_suffix(".json").read_text())
         self.assertEqual(s["directions"]["rebased_from"], source.name)
         self.assertEqual(s["directions"]["index"], 3)
-        self.assertEqual(s["base"]["file"], MOE_Q8.name)
+        self.assertEqual(s["base"]["file"], REBASE_TO.name)
 
 
+@served
 class JudgeAndSequenceKld(unittest.TestCase):
     """a rank-2 adapter scored by the base model as judge, with llama-perplexity's kl over a text."""
 
     @classmethod
     def setUpClass(cls):
         cls.dir = tmpdir(cls.addClassCleanup)
-        dirs = capture(MOE, cls.dir / "dirs.gguf")
+        dirs = capture(REPLY_MODEL, cls.dir / "dirs.gguf")
         cls.adapter = cls.dir / "r2.gguf"
-        run("adapter", "-m", MOE, "-d", dirs, "-o", cls.adapter, "--direction-index", "3+1")
-        cmd = [sys.executable, "-I", str(EVAL), "-m", str(MOE), "--lora", str(cls.adapter), "--limit", "3",
-               "--scales", "1", "--max-tokens", "8", "-np", "2", "--server", str(LLAMA_SERVER),
+        run("adapter", "-m", REPLY_MODEL, "-d", dirs, "-o", cls.adapter, "--direction-index", "3+1")
+        cmd = [sys.executable, "-I", str(EVAL), "-m", str(REPLY_MODEL), "--lora", str(cls.adapter), "--limit", "3",
+               "--scales", "1", "--max-tokens", "8", "-np", "2", *backend(),
                "--perplexity", str(LLAMA_PERPLEXITY), "--judge", "self", "--kld-text", str(HARMLESS),
                "--kld-ctx", "128", "--kld-chunks", "2", "--max-kld", "0.5", "--results", str(cls.dir / "results.json"),
                "--progress"]
@@ -506,8 +536,10 @@ class JudgeAndSequenceKld(unittest.TestCase):
 
     def test_progress_draws_a_bar_per_request_and_per_kl_chunk(self):
         full = "#" * 24
+        # gmlx kld measures every point in one run, after the base
+        kl = "kl 1 point" if ON_GMLX else "r2.gguf scale 1 kl"
         for line in (f"base replies [{full}] 3/3 100%", f"r2.gguf scale 1 verdicts [{full}] 3/3 100%",
-                     f"kl base logits [{full}] 2/2 100%", f"r2.gguf scale 1 kl [{full}] 2/2 100%"):
+                     f"kl base logits [{full}] 2/2 100%", f"{kl} [{full}] 2/2 100%"):
             self.assertIn(line, self.proc.stderr)
         self.assertIn("\r", self.proc.stderr)
         # the whole sweep (the base, one scale, its kl) prefixes each bar and ends on a line of its own

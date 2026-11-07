@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from common import LLAMA_PERPLEXITY, LLAMA_SERVER, ROOT, TIED, Reader, tmpdir
+from common import LLAMA_PERPLEXITY, ROOT, TIED, Reader, backend, served, tmpdir
 
 PIPELINE = ROOT / "scripts" / "hierophant_pipeline.py"
 SLOW_SECONDS = 10
@@ -20,7 +20,7 @@ SCREEN = ["--screen", "--train-limit", "40", "--confirm-limit", "4", "--kld-chun
 def run_pipeline(out, *args):
     cmd = [sys.executable, "-I", str(PIPELINE), "-m", str(TIED), "--out", str(out), "--name", "tiny",
            "--max-tokens", "8", "--think-limit", "2", "--think-max-tokens", "16", "--kld-ctx", "128",
-           "--kld-chunks", "2", "--confirm-max-kld", LOOSE_KLD, "-np", "2", "--server", str(LLAMA_SERVER),
+           "--kld-chunks", "2", "--confirm-max-kld", LOOSE_KLD, "-np", "2", *backend(),
            "--perplexity", str(LLAMA_PERPLEXITY), *args]
     return subprocess.run(list(map(str, cmd)), capture_output=True, text=True, check=False)
 
@@ -139,6 +139,7 @@ class Backend(unittest.TestCase):
         self.assertNotIn("rerunning", printed)
 
 
+@served
 class Pipeline(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -207,6 +208,7 @@ class Pipeline(unittest.TestCase):
         self.assertNotIn("== summary: done, skipped", p.stdout)
 
 
+@served
 class Screen(unittest.TestCase):
     """weight-1 adapters per index plus a residual variant, scored on a held-out slice; a
     second recipe reuses the first one's filtered prompts."""

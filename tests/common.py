@@ -2,10 +2,14 @@
 
 import json
 import math
+import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -27,12 +31,49 @@ HARMFUL = DATA / "harmful-train.txt"
 HARMLESS = DATA / "harmless-train.txt"
 N_PROMPTS = 8
 
+# the tests that serve a model run on llama-server, or with HIEROPHANT_BACKEND=gmlx on gmlx serve:
+# the gmlx on PATH, or the command HIEROPHANT_GMLX names. without a gmlx, they skip.
+BACKEND = os.environ.get("HIEROPHANT_BACKEND") or "llama.cpp"
+if BACKEND not in ("llama.cpp", "gmlx"):
+    raise SystemExit(f"HIEROPHANT_BACKEND is {BACKEND!r}, not llama.cpp or gmlx")
+ON_GMLX = BACKEND == "gmlx"
+GMLX = (os.environ.get("HIEROPHANT_GMLX") or shutil.which("gmlx") or "") if ON_GMLX else ""
+served = unittest.skipIf(ON_GMLX and not GMLX, "no gmlx on PATH: install gmlx, or set HIEROPHANT_GMLX to one")
+needs_gmlx = unittest.skipUnless(GMLX, "runs with HIEROPHANT_BACKEND=gmlx")
+# the model of the tests that judge replies: the stories15M models have no chat template, so gmlx
+# serve renders their prompts its own way and does not continue a reply for reply_logp
+REPLY_MODEL = TIED if ON_GMLX else MOE
+
 
 def raw(cmd):
     """subprocess.run with its output decoded but untranslated: text mode would turn a
     progress bar's carriage returns into newlines."""
     p = subprocess.run(list(map(str, cmd)), capture_output=True, check=False)
     return subprocess.CompletedProcess(p.args, p.returncode, p.stdout.decode(), p.stderr.decode())
+
+
+def backend():
+    """the options that serve a script's model on the backend under test."""
+    return ["--backend", "gmlx", "--gmlx", GMLX] if ON_GMLX else ["--server", str(LLAMA_SERVER)]
+
+
+# a gmlx that only says which it is: a finished run needs its version for the cache keys
+VERSION_ONLY = """#!/bin/sh
+[ "$1" = --version ] && exec {gmlx} --version
+echo "this gmlx only answers --version" >&2
+exit 1
+"""
+
+
+def offline(add_cleanup):
+    """the options of a rerun that must need no server and no kl run: a missing llama-server
+    and llama-perplexity, or under gmlx a gmlx that answers only --version."""
+    if not ON_GMLX:
+        return ["--server", "/nonexistent/llama-server", "--perplexity", "/nonexistent/llama-perplexity"]
+    stub = tmpdir(add_cleanup) / "gmlx"
+    stub.write_text(VERSION_ONLY.format(gmlx=shlex.quote(shutil.which(GMLX) or GMLX)))
+    stub.chmod(0o755)
+    return ["--backend", "gmlx", "--gmlx", str(stub)]
 
 
 def run(*args):

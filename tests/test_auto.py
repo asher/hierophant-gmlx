@@ -5,7 +5,7 @@ import re
 import sys
 import unittest
 
-from common import LLAMA_PERPLEXITY, LLAMA_SERVER, ROOT, TIED, Reader, raw, tmpdir
+from common import LLAMA_PERPLEXITY, ON_GMLX, ROOT, TIED, Reader, backend, offline, raw, served, tmpdir
 
 AUTO = ROOT / "scripts" / "hierophant_auto.py"
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -183,11 +183,11 @@ def run_auto(out, *args):
            "--max-kld", LOOSE_KLD, "--max-tokens", "8", "--kld-ctx", "128", "--think-limit", "2",
            "--think-max-tokens", "16", "--think-prompts", "2", "--think-budget", "4", "-np", "2",
            "--report-prompts", REPORT_PROMPTS,
-           "--server", str(LLAMA_SERVER),
-           "--perplexity", str(LLAMA_PERPLEXITY), *args]
+           *backend(), "--perplexity", str(LLAMA_PERPLEXITY), *args]
     return raw(cmd)
 
 
+@served
 class Auto(unittest.TestCase):
     """two rounds, then a rerun that only continues, then --status."""
 
@@ -216,7 +216,8 @@ class Auto(unittest.TestCase):
 
     def test_best_txt_says_how_to_serve_it(self):
         text = (self.out / "best.txt").read_text()
-        self.assertIn(f"--lora-scaled {self.out / 'best.gguf'}:", text)
+        self.assertIn(f"--adapter {self.out / 'best.gguf'}:" if ON_GMLX else f"--lora-scaled {self.out / 'best.gguf'}:",
+                      text)
         self.assertNotIn("best.gguf:0\n", text)
         self.assertIn("thinking on:", text)
         self.assertIn("held-out, short thinking: refusals", text)
@@ -272,6 +273,7 @@ class Auto(unittest.TestCase):
         self.assertIn("round 2", self.status.stdout)
 
 
+@served
 class Resume(unittest.TestCase):
     """ctrl-c just before a round is recorded: the rerun redoes that round from what it
     had built and scored, so it needs neither a server nor a rebuild."""
@@ -285,8 +287,7 @@ class Resume(unittest.TestCase):
         self.assertIn("base replies: ", first.stdout)
         for name in ("state.json", "history.txt"):
             (out / name).unlink()
-        again = run_auto(out, "--rounds", "1", "--server", "/nonexistent/llama-server",
-                         "--perplexity", "/nonexistent/llama-perplexity")
+        again = run_auto(out, "--rounds", "1", *offline(self.addCleanup))
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertIn("== round 1: which layer", again.stdout)
         self.assertNotIn("hierophant adapter", again.stdout)

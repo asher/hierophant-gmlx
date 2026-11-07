@@ -1,6 +1,6 @@
 """capture through gmlx: the gguf writer, the helper that turns a gmlx capture into a
-directions file hierophant adapter reads, against a fake gmlx, and, with HIEROPHANT_GMLX
-naming a gmlx, a real capture compared with hierophant capture's."""
+directions file hierophant adapter reads, against a fake gmlx, and, with HIEROPHANT_BACKEND=gmlx,
+a real capture compared with hierophant capture's."""
 
 import json
 import math
@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from common import (
+    GMLX,
     HARMFUL,
     HARMLESS,
     N_PROMPTS,
@@ -23,6 +24,7 @@ from common import (
     adapter_direction,
     capture,
     layer_means,
+    needs_gmlx,
     raw,
     run,
     tmpdir,
@@ -31,8 +33,6 @@ from common import (
 from gguf_lite import KV_STRING, KV_U32, TYPE_F16, TYPE_F32, f32_bytes, write
 
 HELPER = ROOT / "scripts" / "gmlx_capture.py"
-GMLX = os.environ.get("HIEROPHANT_GMLX", "")
-needs_gmlx = unittest.skipUnless(GMLX, "set HIEROPHANT_GMLX to a gmlx command to run it")
 N_EMBD, N_LAYER = 576, 30  # the tiny dense model's
 # the bar a capture on gmlx meets against llama.cpp's on 8 prompts: its means agree to bf16
 # precision, and so does the direction at a middle layer, where the difference is not tiny

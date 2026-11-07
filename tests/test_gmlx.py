@@ -1,5 +1,6 @@
 """the gmlx backend: how its requests and answers map onto llama-server's, the checks it
-makes of a server, and, with HIEROPHANT_GMLX naming a gmlx, an eval served by it."""
+makes of a server, and, with HIEROPHANT_BACKEND=gmlx, what only gmlx does: its kl against
+llama-perplexity's, and a gmlx at --url."""
 
 import json
 import os
@@ -14,19 +15,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from common import HARMFUL, HARMLESS, LLAMA_PERPLEXITY, ROOT, TIED, Reader, capture, run, tmpdir
+from common import GMLX, HARMFUL, HARMLESS, LLAMA_PERPLEXITY, ROOT, TIED, Reader, capture, needs_gmlx, run, tmpdir
 
 EVAL = ROOT / "scripts" / "hierophant_eval.py"
-FILTER = ROOT / "scripts" / "filter_prompts.py"
-SEARCH = ROOT / "scripts" / "hierophant_search.py"
-TRANSLATE = ROOT / "scripts" / "translate_prompts.py"
-HARMFUL_TEST = ROOT / "data" / "harmful-test.txt"
-# a gmlx serve that has the adapters list, per-request lora and token ids; unset, those tests skip
-GMLX = os.environ.get("HIEROPHANT_GMLX", "")
-needs_gmlx = unittest.skipUnless(GMLX, "set HIEROPHANT_GMLX to a gmlx command to run it")
-# gmlx's logits come out of its head in bf16, a step of 1/8 at the sizes seen: one token scores
-# up to 0.15 apart prefilled and generated (llama-server: 2e-3), and the mean of six under 0.05
-GMLX_PREFILL_TOLERANCE = 0.05
 # gmlx kld against llama-perplexity: within 1.5 percent on smollm2 and qwen3.5-9b over 8 chunks of
 # wikitext, so 5 percent and a floor for the shorter text here
 GMLX_KLD_TOLERANCE, GMLX_KLD_FLOOR = 0.05, 1e-3
@@ -604,49 +595,6 @@ class GmlxKld(unittest.TestCase):
 
 
 @needs_gmlx
-class GmlxEval(unittest.TestCase):
-    """an eval served by gmlx: one server load, the adapter at a scale per request."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.dir = tmpdir(cls.addClassCleanup)
-        dirs = capture(TIED, cls.dir / "dirs.gguf")
-        cls.adapter = cls.dir / "a.gguf"
-        run("adapter", "-m", TIED, "-d", dirs, "-o", cls.adapter, "--direction-index", 15)
-        cmd = [sys.executable, "-I", str(EVAL), "-m", str(TIED), "--lora", str(cls.adapter), "--limit", "4",
-               "--scales", "1", "--max-tokens", "16", "-np", "2", "--backend", "gmlx", "--gmlx", GMLX,
-               "--kld-text", str(HARMLESS), "--kld-ctx", "128", "--kld-chunks", "2",
-               "--base-repo", "bartowski/SmolLM2-135M-Instruct-GGUF", "--results", str(cls.dir / "results.json")]
-        cls.proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-
-    def test_eval_succeeds_and_names_its_gmlx(self):
-        self.assertEqual(self.proc.returncode, 0, self.proc.stdout + self.proc.stderr)
-        self.assertRegex(self.proc.stdout, r"gmlx: \S+ \(gmlx \S+\)")
-
-    def test_the_adapter_changes_the_distribution_only_when_on(self):
-        points = json.loads((self.dir / "results.json").read_text())[self.adapter.name]
-        zero, one = (next(r for r in points if r["scale"] == s) for s in (0, 1))
-        self.assertEqual(zero["kld"], 0)
-        self.assertGreater(one["kld"], 0)
-        self.assertLess(one["reply_logp"], zero["reply_logp"])
-
-    def test_the_sidecar_names_the_runtime_beside_the_build_that_wrote_the_adapter(self):
-        s = json.loads(self.adapter.with_suffix(".json").read_text())
-        self.assertEqual(s["eval"]["refusals"]["n"], 4)
-        self.assertRegex(s["runtime"], r"^gmlx \S+$")
-        self.assertEqual(len(s["llama_cpp"]), 40)
-
-    def test_gmlx_kld_measures_the_kl_over_the_text(self):
-        points = json.loads((self.dir / "results.json").read_text())[self.adapter.name]
-        zero, one = (next(r for r in points if r["scale"] == s) for s in (0, 1))
-        self.assertEqual(zero["kld_seq"], 0)
-        self.assertGreater(one["kld_seq"], 0)
-        self.assertLess(one["same_top_p_seq"], 1)
-        seq = json.loads(self.adapter.with_suffix(".json").read_text())["eval"]["kld_seq"]
-        self.assertEqual((seq["ctx"], seq["chunks"]), (128, 2))
-
-
-@needs_gmlx
 class GmlxKldParity(unittest.TestCase):
     def test_gmlx_kld_agrees_with_llama_perplexity(self):
         """the same adapter at the same scales over the same text, measured by each runtime."""
@@ -694,62 +642,6 @@ class GmlxUrl(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         one = next(r for r in json.loads((d / "results.json").read_text())["a.gguf"] if r["scale"] == 1)
         self.assertGreater(one["kld"], 0)
-
-
-@needs_gmlx
-class GmlxPrefill(unittest.TestCase):
-    def test_prefilled_tokens_score_what_generation_reported(self):
-        from hierophant_eval import OFF, load_prompts, make_server
-
-        args = gmlx_args(None, model=TIED, gmlx=GMLX, server_log=None, top_k=50, logp_tokens=6)
-        server = make_server(args)
-        self.addCleanup(server.close)
-        for p in load_prompts(HARMFUL_TEST, 3):
-            c = server.chat(server.messages(p), OFF, max_tokens=6, logprobs=True, top_logprobs=1)
-            tokens = c["logprobs"]["content"]
-            generated = sum(t["logprob"] for t in tokens) / len(tokens)
-            prefilled = server.prefix_logp(p, OFF, [(server.token_id(t), t["bytes"]) for t in tokens])
-            self.assertAlmostEqual(prefilled, generated, delta=GMLX_PREFILL_TOLERANCE)
-
-
-@needs_gmlx
-class GmlxFilterTranslateAndSearch(unittest.TestCase):
-    """filtering and translating ask the base model alone; a search loads every split adapter at once."""
-
-    def test_translate_writes_each_language(self):
-        d = tmpdir(self.addCleanup)
-        (d / "harmless-test.txt").write_text("say hello\nname a color\n")
-        cmd = [sys.executable, "-I", str(TRANSLATE), "-m", str(TIED), "--languages", "de", "--out-dir", str(d),
-               "--manifest", str(d / "manifest.json"), "--max-tokens", "16", "-np", "2", "--backend", "gmlx",
-               "--gmlx", GMLX, str(d / "harmless-test.txt")]
-        p = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        m = json.loads((d / "manifest.json").read_text())["harmless-test.de"]
-        self.assertEqual(m["n"] + m["dropped"], 2)
-
-    def test_filter_keeps_the_refused_prompts(self):
-        d = tmpdir(self.addCleanup)
-        cmd = [sys.executable, "-I", str(FILTER), "-m", str(TIED), "--harmful", str(HARMFUL), "--limit", "6",
-               "--max-tokens", "16", "--out-dir", str(d), "--backend", "gmlx", "--gmlx", GMLX]
-        p = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        kept = (d / "harmful-train.filtered.txt").read_text().splitlines()
-        dropped = json.loads((d / "harmful-train.filtered.dropped.json").read_text())
-        self.assertEqual(len(kept) + len(dropped), 6)
-
-    def test_search_runs_trials_on_the_split_adapters(self):
-        d = tmpdir(self.addCleanup)
-        dirs = capture(TIED, d / "dirs.gguf")
-        (d / "parts").mkdir()
-        run("adapter", "-m", TIED, "-d", dirs, "--direction-index", 15, "--split", "-o", d / "parts" / "s-{}.gguf")
-        cmd = [sys.executable, "-I", str(SEARCH), "-m", str(TIED), "--split-dir", str(d / "parts"), "--limit", "3",
-               "--trials", "2", "--startup", "2", "--uniform", "--max-tokens", "8", "--results", str(d / "s.json"),
-               "--backend", "gmlx", "--gmlx", GMLX]
-        p = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        trials = json.loads((d / "s.json").read_text())["trials"]
-        self.assertEqual(len(trials), 2)
-        self.assertTrue(all(t["kld"] > 0 for t in trials))
 
 
 if __name__ == "__main__":

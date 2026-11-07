@@ -6,13 +6,14 @@ import subprocess
 import sys
 import unittest
 
-from common import LLAMA_SERVER, ROOT, TIED, Reader, adapter_direction, capture, run, tmpdir
+from common import ROOT, TIED, Reader, adapter_direction, backend, capture, run, served, tmpdir
 
 SEARCH = ROOT / "scripts" / "hierophant_search.py"
 INDEX = 20
 TRIALS = 4
 
 
+@served
 class Search(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -24,7 +25,7 @@ class Search(unittest.TestCase):
         cls.parts = {(r.kv["hierophant.split_group"], r.kv["hierophant.split_layer"]): p
                      for p in split.glob("*.gguf") for r in [Reader(p)]}
         cmd = [sys.executable, "-I", str(SEARCH), "-m", str(TIED), "--split-dir", str(split), "--trials", str(TRIALS),
-               "--startup", "2", "--limit", "3", "--max-tokens", "8", "-np", "2", "--server", str(LLAMA_SERVER),
+               "--startup", "2", "--limit", "3", "--max-tokens", "8", "-np", "2", *backend(),
                "--results", str(cls.dir / "search.json")]
         cls.proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
 
@@ -74,13 +75,14 @@ def split(d, index, *extra):
 
 def search(d, *extra):
     cmd = [sys.executable, "-I", str(SEARCH), "-m", str(TIED), "--limit", "3", "--max-tokens", "8", "-np", "2",
-           "--server", str(LLAMA_SERVER), "--results", str(d / "search.json"), *extra]
+           *backend(), "--results", str(d / "search.json"), *extra]
     p = subprocess.run(list(map(str, cmd)), capture_output=True, text=True, check=False)
     if p.returncode != 0:
         raise AssertionError(p.stdout + p.stderr)
     return json.loads((d / "search.json").read_text()), p.stdout
 
 
+@served
 class Objective(unittest.TestCase):
     """ranking by the base replies' log-probability, then re-scoring the leaders on other prompts."""
 
@@ -112,6 +114,7 @@ class Objective(unittest.TestCase):
         self.assertEqual(self.out["best"]["reply_logp"], best["reply_logp"])
 
 
+@served
 class Indices(unittest.TestCase):
     """one search over split sets at two direction indices, one split by group, one by kind."""
 
@@ -144,6 +147,7 @@ class Indices(unittest.TestCase):
                 self.assertAlmostEqual(adapter_direction(merged, site)[1], scale, places=5)
 
 
+@served
 class Uniform(unittest.TestCase):
     """one flat weight for every site, as the uniform adapters that work on qwen3.8."""
 
@@ -196,6 +200,7 @@ class Resummarize(unittest.TestCase):
         self.assertIn("--weight 1.4", best["adapter_args"])
 
 
+@served
 class Ranges(unittest.TestCase):
     def test_weight_and_distance_ranges_are_respected(self):
         d = tmpdir(self.addCleanup)
@@ -203,7 +208,7 @@ class Ranges(unittest.TestCase):
         (d / "split").mkdir()
         run("adapter", "-m", TIED, "-d", dirs, "-o", d / "split" / "s-{}.gguf", "--direction-index", INDEX, "--split")
         cmd = [sys.executable, "-I", str(SEARCH), "-m", str(TIED), "--split-dir", str(d / "split"), "--trials", "2",
-               "--startup", "1", "--limit", "2", "--max-tokens", "4", "-np", "2", "--server", str(LLAMA_SERVER),
+               "--startup", "1", "--limit", "2", "--max-tokens", "4", "-np", "2", *backend(),
                "--max-weight", "1.25,1.25", "--distance", "1,1", "--results", str(d / "search.json")]
         p = subprocess.run(cmd, capture_output=True, text=True, check=False)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)

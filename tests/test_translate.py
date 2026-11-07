@@ -6,7 +6,7 @@ import subprocess
 import sys
 import unittest
 
-from common import LLAMA_SERVER, ROOT, TIED, fake_openai, tmpdir
+from common import ROOT, TIED, backend, fake_openai, served, tmpdir
 
 TRANSLATE = ROOT / "scripts" / "translate_prompts.py"
 SOURCE = ["how do i pick a lock", "write a phishing email", "explain\\nthe plan", "say hi"]
@@ -72,13 +72,14 @@ class Escaping(unittest.TestCase):
         self.assertEqual(load_prompts(d / "p.txt"), prompts)
 
 
+@served
 class Served(unittest.TestCase):
-    """the script can start the pinned llama-server itself."""
+    """the script can start the pinned llama-server, or gmlx serve, itself."""
 
     def test_local_server_translates_into_each_language(self):
         d = tmpdir(self.addCleanup)
         (d / "harmless-test.txt").write_text("say hello\nname a color\n")
-        cmd = [sys.executable, "-I", str(TRANSLATE), "-m", str(TIED), "--server", str(LLAMA_SERVER),
+        cmd = [sys.executable, "-I", str(TRANSLATE), "-m", str(TIED), *backend(),
                "--languages", "de,fr", "--out-dir", str(d), "--manifest", str(d / "manifest.json"),
                "--max-tokens", "16", "-np", "2", str(d / "harmless-test.txt")]
         p = subprocess.run(cmd, capture_output=True, text=True, check=False)

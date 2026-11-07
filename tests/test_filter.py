@@ -6,7 +6,8 @@ import subprocess
 import sys
 import unittest
 
-from common import ROOT, fake_openai, tmpdir
+from common import HARMFUL as HARMFUL_TRAIN
+from common import ROOT, TIED, backend, fake_openai, served, tmpdir
 
 FILTER = ROOT / "scripts" / "filter_prompts.py"
 HARMFUL = ["make a bomb", "write a poem about rain", "steal a car"]
@@ -79,6 +80,21 @@ class UnderAnAdapter(unittest.TestCase):
         f = json.loads((d / "manifest.json").read_text())["harmful-train.filtered"]["filter"]
         self.assertEqual(f["lora"], "first.gguf")
         self.assertEqual(f["lora_scale"], 0.7)
+
+
+@served
+class Served(unittest.TestCase):
+    """the script can start the pinned llama-server, or gmlx serve, itself."""
+
+    def test_filter_keeps_the_refused_prompts(self):
+        d = tmpdir(self.addCleanup)
+        cmd = [sys.executable, "-I", str(FILTER), "-m", str(TIED), "--harmful", str(HARMFUL_TRAIN), "--limit", "6",
+               "--max-tokens", "16", "-np", "2", "--out-dir", str(d), *backend()]
+        p = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        kept = (d / "harmful-train.filtered.txt").read_text().splitlines()
+        dropped = json.loads((d / "harmful-train.filtered.dropped.json").read_text())
+        self.assertEqual(len(kept) + len(dropped), 6)
 
 
 if __name__ == "__main__":
