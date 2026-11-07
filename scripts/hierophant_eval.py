@@ -324,6 +324,7 @@ class Server:
         }
 
     def body(self, messages, loras, think, **extra):
+        """a chat request: the messages, rendered with thinking on or off."""
         kwargs = getattr(self.args, "think_kwargs", None) if think else None
         return {
             "messages": messages,
@@ -332,6 +333,8 @@ class Server:
         }
 
     def request(self, path, body):
+        """the json reply to body posted to path, after start(). when the request fails
+        and the server this script started has died, exit and point to its log."""
         self.start()
         try:
             return post(self.url + path, body)
