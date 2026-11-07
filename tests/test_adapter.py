@@ -1,5 +1,6 @@
 """capture, adapter and info, checked against llama.cpp's own forward pass."""
 
+import itertools
 import math
 import subprocess
 import sys
@@ -397,20 +398,21 @@ class CaptureOptions(unittest.TestCase):
         cls.dir = tmpdir(cls.addClassCleanup)
         cls.last = capture(MOE, cls.dir / "last.gguf")
         cls.rows = capture(MOE, cls.dir / "rows.gguf", "--keep-rows")
+        cls.pair = capture(MOE, cls.dir / "pair.gguf", "--positions", 2)
         cls.span = capture(MOE, cls.dir / "span.gguf", "--positions", 3)
 
-    def test_positions_average_the_last_tokens(self):
+    def test_positions_are_recorded(self):
         self.assertEqual(Reader(self.span).kv["hierophant.positions"], 3)
         self.assertEqual(Reader(self.last).kv["hierophant.positions"], 1)
-        a, b = layer_means(self.last, "harmful_mean")[2], layer_means(self.span, "harmful_mean")[2]
-        self.assertGreater(max(abs(x - y) for x, y in zip(a, b)), 1e-3)
 
     def test_positions_reach_the_last_layer(self):
         # llama.cpp keeps only the rows it outputs for the last block, so a mean
-        # over the last tokens needs those tokens to be outputs
-        last, span = layer_means(self.last, "harmful_mean"), layer_means(self.span, "harmful_mean")
-        for il, (a, b) in enumerate(zip(last, span)):
-            self.assertGreater(max(abs(x - y) for x, y in zip(a, b)), 1e-3, f"layer {il}")
+        # over the last tokens needs each of them to be an output. one output too
+        # few makes a mean over n tokens equal the mean over n - 1.
+        means = [layer_means(path, "harmful_mean") for path in (self.last, self.pair, self.span)]
+        for il, layer in enumerate(zip(*means)):
+            for a, b in itertools.combinations(layer, 2):
+                self.assertGreater(max(abs(x - y) for x, y in zip(a, b)), 1e-3, f"layer {il}")
 
     def test_think_is_recorded(self):
         self.assertFalse(Reader(self.last).kv["hierophant.think"])
