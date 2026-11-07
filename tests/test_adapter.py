@@ -526,6 +526,25 @@ class WideCaptureAcrossUbatches(CaptureAcrossUbatches):
     word = "abcde"  # llama.cpp's test tokenizer cuts text into 5-byte tokens
 
 
+def peak_rss(*args):
+    """the peak resident memory of one hierophant run, in getrusage's unit."""
+    code = ("import resource, subprocess, sys; subprocess.run(sys.argv[1:], check=True, capture_output=True); "
+            "print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)")
+    p = subprocess.run([sys.executable, "-I", "-c", code, HIEROPHANT, *args], capture_output=True, text=True,
+                       check=True)
+    return int(p.stdout)
+
+
+class CaptureMemory(unittest.TestCase):
+    def test_positions_past_the_prompt_cost_no_memory(self):
+        d = tmpdir(self.addCleanup)
+        args = ["capture", "-m", TIED, "--harmful", HARMFUL, "--harmless", HARMLESS, "--limit", N_PROMPTS,
+                "-t", 4, "-o", d / "x.gguf"]
+        base = peak_rss(*map(str, args), "--positions", "1")
+        # 4096 rows of every layer would be 280 mb on this model, near twice the base
+        self.assertLess(peak_rss(*map(str, args), "--positions", "4096"), 1.1 * base)
+
+
 class CaptureSets(unittest.TestCase):
     def test_several_prompt_files_are_pooled(self):
         d = tmpdir(self.addCleanup)

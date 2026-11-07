@@ -113,7 +113,8 @@ static bool on_eval(ggml_tensor * t, bool ask, void * user_data) {
     const int64_t row   = s->n_streams * s->n_embd;
     const int64_t n_new = std::min(s->positions, n_tokens);
     const int64_t n_old = std::min(tail.n, s->positions - n_new);
-    tail.rows.resize(s->positions * row);
+    // grown to the rows seen, not to --positions, which may be far past the prompt
+    tail.rows.resize(std::max<size_t>(tail.rows.size(), (n_old + n_new) * row));
     std::copy(tail.rows.begin() + (tail.n - n_old) * row, tail.rows.begin() + tail.n * row, tail.rows.begin());
     for (int64_t p = 0; p < n_new; p++) {
         ggml_backend_tensor_get(t, &tail.rows[(n_old + p) * row], (n_tokens - n_new + p) * tok_nb, row * sizeof(float));
