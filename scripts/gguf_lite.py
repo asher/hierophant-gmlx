@@ -71,20 +71,3 @@ class Reader:
             return list(struct.unpack_from(f"<{n}e", self.buf, start))
         raise ValueError(f"tensor {name} has unsupported type {info['type']}")
 
-
-def with_columns(src, dst, names):
-    """copy the gguf src to dst with each named one-dimensional tensor stored as a
-    one-column matrix ([n] as [n, 1]): the same data under a header a reader that
-    wants it two-dimensional takes."""
-    r = Reader(src)
-    out = bytearray(r.buf[:r.info_start])
-    for name, info in r.tensors.items():
-        ne = info["ne"] + [1] if name in names and len(info["ne"]) == 1 else info["ne"]
-        raw = name.encode()
-        out += struct.pack("<Q", len(raw)) + raw + struct.pack(f"<I{len(ne)}QIQ", len(ne), *ne, info["type"],
-                                                               info["offset"])
-    align = r.kv.get("general.alignment", DEFAULT_ALIGNMENT)
-    out += bytes(-len(out) % align)
-    with open(dst, "wb") as f:
-        f.write(out)
-        f.write(memoryview(r.buf)[r.data_start:])

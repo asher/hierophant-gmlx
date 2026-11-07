@@ -31,7 +31,7 @@ from itertools import zip_longest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gguf_lite import Reader, with_columns
+from gguf_lite import Reader
 from progress import Bar, outer
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -430,24 +430,14 @@ class GmlxServer(Server):
         super().__init__(args, adapters, cache)
         self.tmp = self.log_path = self.version_line = None
         self.prefills = self.prefill_checked = False
-        # absolute, since gmlx serve starts in a folder of its own
-        found = shutil.which(str(args.gmlx))
-        self.command = str(Path(found).absolute()) if found else str(args.gmlx)
-        self.loaded = list(self.adapters)  # what the server reads for each adapter
+        self.command = gmlx_command(args.gmlx)
         if args.top_k > GMLX_TOP_K:
             sys.exit(f"error: gmlx returns at most {GMLX_TOP_K} top logprobs; lower --top-k")
 
     def version(self):
-        """gmlx's --version line, as installed; there is no version floor, since a gmlx run
-        from a source tree can report another's (feature probes decide instead)."""
         with self.lock:
             if self.version_line is None:
-                try:
-                    p = subprocess.run([self.command, "--version"], capture_output=True, text=True, check=False)
-                except OSError as e:
-                    sys.exit(f"error: cannot run gmlx ({self.command}): {e}; install gmlx or pass --gmlx PATH")
-                lines = p.stdout.strip().splitlines()
-                self.version_line = lines[0] if p.returncode == 0 and lines else "gmlx of unknown version"
+                self.version_line = gmlx_version(self.command)
             return self.version_line
 
     def runtime(self):
@@ -463,14 +453,11 @@ class GmlxServer(Server):
         print(f"gmlx: {self.command} ({self.version()})", flush=True)
         self.tmp = tempfile.TemporaryDirectory(prefix="hierophant-gmlx-")
         d = Path(self.tmp.name)
-        self.loaded = [gmlx_loadable(Path(lora), d / str(i)) for i, lora in enumerate(self.adapters)]
-        if self.loaded != [Path(lora).resolve() for lora in self.adapters]:
-            print("gmlx: rank-1 adapters are served from copies whose lora_a is two-dimensional", flush=True)
         config = {
             "server": {"family_defaults": False, "cache": {"enabled": True, "disk": False}},
             "models": {GMLX_MODEL: {
                 "path": str(Path(a.model).resolve()), "pin": True, "ttl_s": 0, "speculative": False,
-                "adapters": [{"path": str(path), "strength": 0} for path in self.loaded],
+                "adapters": [{"path": str(Path(lora).resolve()), "strength": 0} for lora in self.adapters],
             }},
         }
         cfg = d / "gmlx.yaml"
@@ -535,10 +522,7 @@ class GmlxServer(Server):
                  timeout=HEALTH_TIMEOUT)
             entry = self.entry()
         got = [x.get("sha256") for x in entry["adapters"]]
-        # a copy made for gmlx lives for this run only, so its hash is not kept
-        want = [file_sha(self.cache, a) if Path(a).resolve() == Path(b).resolve() else sha256(b)
-                for a, b in zip(self.adapters, self.loaded)]
-        if got != want:
+        if got != [file_sha(self.cache, a) for a in self.adapters]:
             sys.exit(f"error: {entry['id']} at {self.url} loads adapters {[x['name'] for x in entry['adapters']]} "
                      f"that are not --lora {[Path(x).name for x in self.adapters]} in order (by sha256)")
         if self.prefills:
@@ -664,17 +648,22 @@ def gmlx_error(e):
     return text
 
 
-def gmlx_loadable(path, d):
-    """path, or a copy of it in d whose rank-1 lora_a tensors are two-dimensional: ggml
-    writes a [n, 1] tensor as one-dimensional, which llama.cpp reads and gmlx's adapter
-    loader refuses ("share no dimension - cannot infer rank")."""
-    path = path.resolve()
-    vectors = {n for n, t in Reader(path).tensors.items() if n.endswith(".lora_a") and len(t["ne"]) == 1}
-    if not vectors:
-        return path
-    d.mkdir(parents=True, exist_ok=True)
-    with_columns(path, d / path.name, vectors)
-    return d / path.name
+def gmlx_command(name):
+    """--gmlx as an absolute path where it names one on PATH or from here, since gmlx serve
+    starts in a folder of its own."""
+    found = shutil.which(str(name))
+    return str(Path(found).absolute()) if found else str(name)
+
+
+def gmlx_version(command):
+    """gmlx's --version line, as installed; there is no version floor, since a gmlx run
+    from a source tree can report another's (feature probes decide instead)."""
+    try:
+        p = subprocess.run([command, "--version"], capture_output=True, text=True, check=False)
+    except OSError as e:
+        sys.exit(f"error: cannot run gmlx ({command}): {e}; install gmlx or pass --gmlx PATH")
+    lines = p.stdout.strip().splitlines()
+    return lines[0] if p.returncode == 0 and lines else "gmlx of unknown version"
 
 
 def make_server(args, adapters=None, cache=None):

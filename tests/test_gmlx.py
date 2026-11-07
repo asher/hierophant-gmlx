@@ -434,36 +434,12 @@ class GmlxStart(unittest.TestCase):
         self.assertEqual((entry["pin"], entry["ttl_s"], entry["speculative"]), (True, 0, False))
         adapters = entry["adapters"]
         self.assertEqual([a["strength"] for a in adapters], [0, 0])
-        # the rank-2 adapter as it is; the rank-1 one from a copy gmlx can read, in --lora order
-        self.assertEqual(adapters[0]["path"], str((d / "r2.gguf").resolve()))
-        self.assertEqual(Path(adapters[1]["path"]).name, "r1.gguf")
-        self.assertNotEqual(Path(adapters[1]["path"]).parent, d.resolve())
+        # each adapter's own file, a rank-1 one included, in --lora order
+        self.assertEqual([a["path"] for a in adapters], [str((d / n).resolve()) for n in ("r2.gguf", "r1.gguf")])
         proc = server.proc
         server.close()
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(json.loads(out.read_text())["stopped"], "SIGTERM")
-
-
-class Columns(unittest.TestCase):
-    """ggml writes a rank-1 lora_a as one-dimensional; the copy gmlx is given holds the same
-    data as a one-column matrix."""
-
-    def test_the_copy_holds_the_same_tensors_with_two_dimensional_lora_a(self):
-        from hierophant_eval import gmlx_loadable
-
-        d = tmpdir(self.addCleanup)
-        dirs = capture(TIED, d / "dirs.gguf")
-        run("adapter", "-m", TIED, "-d", dirs, "-o", d / "a.gguf", "--direction-index", 15)
-        run("adapter", "-m", TIED, "-d", dirs, "-o", d / "r2.gguf", "--direction-index", "15+20")
-        src, copy = Reader(d / "a.gguf"), Reader(gmlx_loadable(d / "a.gguf", d / "copy"))
-        self.assertEqual(copy.kv, src.kv)
-        for name, info in src.tensors.items():
-            self.assertEqual(copy.tensor(name), src.tensor(name))
-            want = info["ne"] + [1] if name.endswith(".lora_a") else info["ne"]
-            self.assertEqual(copy.tensors[name]["ne"], want)
-        self.assertTrue(any(len(i["ne"]) == 1 for n, i in src.tensors.items() if n.endswith(".lora_a")))
-        # a rank-2 adapter's lora_a is two-dimensional already, and is served as it is
-        self.assertEqual(gmlx_loadable(d / "r2.gguf", d / "copy2"), (d / "r2.gguf").resolve())
 
 
 @needs_gmlx
@@ -497,6 +473,30 @@ class GmlxEval(unittest.TestCase):
         self.assertEqual(s["eval"]["refusals"]["n"], 4)
         self.assertRegex(s["runtime"], r"^gmlx \S+$")
         self.assertEqual(len(s["llama_cpp"]), 40)
+
+
+@needs_gmlx
+class GmlxUrl(unittest.TestCase):
+    def test_a_gmlx_at_url_serves_a_rank_1_adapter_from_its_own_file(self):
+        """ggml writes a rank-1 lora_a as one-dimensional; gmlx loads it as it is, so the
+        server's /v1/models hashes are the adapter file's."""
+        from hierophant_eval import make_server
+
+        d = tmpdir(self.addCleanup)
+        dirs = capture(TIED, d / "dirs.gguf")
+        lora = d / "a.gguf"
+        run("adapter", "-m", TIED, "-d", dirs, "-o", lora, "--direction-index", 15)
+        self.assertEqual(len(Reader(lora).tensors["blk.0.attn_output.weight.lora_a"]["ne"]), 1)
+        server = make_server(gmlx_args(None, [lora], model=TIED, gmlx=GMLX, server_log=None, top_k=50))
+        self.addCleanup(server.close)
+        server.start()
+        cmd = [sys.executable, "-I", str(EVAL), "-m", str(TIED), "--lora", str(lora), "--limit", "2", "--scales", "1",
+               "--max-tokens", "8", "-np", "2", "--backend", "gmlx", "--gmlx", GMLX, "--url", server.url,
+               "--no-sidecar", "--results", str(d / "results.json")]
+        p = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        one = next(r for r in json.loads((d / "results.json").read_text())["a.gguf"] if r["scale"] == 1)
+        self.assertGreater(one["kld"], 0)
 
 
 @needs_gmlx
