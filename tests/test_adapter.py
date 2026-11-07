@@ -2,6 +2,7 @@
 
 import itertools
 import math
+import re
 import subprocess
 import sys
 import unittest
@@ -459,34 +460,61 @@ class CaptureOptions(unittest.TestCase):
         self.assertIn("--keep-rows", p.stderr)
 
 
+UBATCH = 8
+POSITIONS = (1, 2, 3, 64)
+
+
 class CaptureAcrossUbatches(unittest.TestCase):
-    """llama.cpp decodes a long prompt in ubatches of 512 tokens; the last tokens of
-    a prompt of 513 or 514 tokens fall on both sides of that boundary."""
+    """a prompt longer than -ub is decoded in several ubatches, so its last tokens can
+    fall on both sides of a boundary. the prompts are one token apart and end at every
+    offset into a ubatch, and a capture in small ubatches matches one in a single
+    ubatch. --positions 64 is past every prompt's length, so it averages them whole."""
+
+    model = MOE
+    word = " the"  # one token per repeat
 
     @classmethod
     def setUpClass(cls):
         cls.dir = tmpdir(cls.addClassCleanup)
-        cls.prompts = cls.dir / "long.txt"
-        cls.prompts.write_text("".join(" ".join(["the"] * n) + "\n" for n in range(478, 494)))
+        cls.prompts = cls.dir / "prompts.txt"
+        cls.prompts.write_text("".join(cls.word * n + "\n" for n in range(20, 20 + 2 * UBATCH)))
         files = ["--harmful", cls.prompts, "--harmless", cls.prompts, "-t", 4, "--keep-rows"]
-        cls.captures = [run_capture(MOE, cls.dir / f"p{n}.gguf", files, "--positions", n) for n in (1, 2, 3)]
+        cls.split, cls.whole = {}, {}
+        for n in POSITIONS:
+            cls.split[n] = run_capture(cls.model, cls.dir / f"split{n}.gguf", files, "-ub", UBATCH, "--positions", n)
+            cls.whole[n] = run_capture(cls.model, cls.dir / f"whole{n}.gguf", files, "-ub", 256, "--positions", n)
+        cls.past = run_capture(cls.model, cls.dir / "past.gguf", files, "-ub", UBATCH, "--positions", 128)
 
-    def test_prompts_cross_the_ubatch_boundary(self):
-        p = raw([HIEROPHANT, "capture", "-m", MOE, "--harmful", self.prompts, "--harmless", self.prompts,
-                 "-c", 512, "-o", self.dir / "x.gguf"])
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("has 513 tokens", p.stderr)
+    def first_over(self, n_ctx):
+        """the token count of the first prompt longer than n_ctx."""
+        p = raw([HIEROPHANT, "capture", "-m", self.model, "--harmful", self.prompts, "--harmless", self.prompts,
+                 "-c", n_ctx, "-o", self.dir / "x.gguf"])
+        found = re.search(r"has (\d+) tokens", p.stderr)
+        self.assertIsNotNone(found, p.stderr[-2000:])
+        return int(found[1])
 
-    def test_positions_span_the_boundary_at_every_layer(self):
-        # with only the final ubatch averaged, a mean over n tokens equals one over n - 1
-        readers = [Reader(path) for path in self.captures]
-        n_embd, n, n_layer = readers[0].tensors["harmless_rows"]["ne"]
-        flats = [r.tensor("harmless_rows") for r in readers]
-        for il in range(n_layer):
-            for i in range(n):
-                at = slice((il * n + i) * n_embd, (il * n + i + 1) * n_embd)
-                for a, b in itertools.combinations([flat[at] for flat in flats], 2):
-                    self.assertGreater(max(abs(x - y) for x, y in zip(a, b)), 1e-3, f"layer {il}, prompt {i}")
+    def test_prompts_end_one_and_two_tokens_past_a_boundary(self):
+        shortest = self.first_over(1)
+        boundary = -(-shortest // UBATCH) * UBATCH
+        self.assertEqual(self.first_over(boundary), boundary + 1)
+        self.assertEqual(self.first_over(boundary + 1), boundary + 2)
+        self.assertLess(shortest + 2 * UBATCH - 1, 64)  # the longest
+
+    def test_small_ubatches_match_a_single_ubatch(self):
+        # rows are stored as f16, and other ubatch sizes run other kernels
+        for n in POSITIONS:
+            a, b = Reader(self.split[n]), Reader(self.whole[n])
+            n_embd, n_prompts, n_layer = a.tensors["harmless_rows"]["ne"]
+            flat_a, flat_b = a.tensor("harmless_rows"), b.tensor("harmless_rows")
+            for il in range(n_layer):
+                for i in range(n_prompts):
+                    at = slice((il * n_prompts + i) * n_embd, (il * n_prompts + i + 1) * n_embd)
+                    diff = max(abs(x - y) for x, y in zip(flat_a[at], flat_b[at]))
+                    scale = max(abs(y) for y in flat_b[at])
+                    self.assertLess(diff, 1e-2 * scale, f"--positions {n}, layer {il}, prompt {i}")
+
+    def test_positions_past_the_prompt_average_all_of_it(self):
+        self.assertEqual(Reader(self.past).tensor("harmless_rows"), Reader(self.split[64]).tensor("harmless_rows"))
 
 
 class CaptureSets(unittest.TestCase):

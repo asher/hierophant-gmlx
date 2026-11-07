@@ -270,11 +270,18 @@ static llama_context * open_context(const args & a, llama_model * model, capture
     state.tails.assign(state.n_layer, {});
     state.seen.assign(state.n_layer, false);
 
+    // one decode per prompt, in ubatches of the default size unless -ub sets it:
+    // a ubatch of n_ctx tokens would grow the compute buffer with it. on_eval
+    // spans ubatches instead.
+    const int n_ubatch = a.i32("-ub", (int) llama_context_default_params().n_ubatch);
+    if (n_ubatch < 1) {
+        fatal("-ub must be at least 1");
+    }
+
     auto cparams              = llama_context_default_params();
     cparams.n_ctx             = a.i32("-c", DEFAULT_N_CTX);
-    // one decode per prompt; n_ubatch keeps its default, since a ubatch of n_ctx
-    // tokens would grow the compute buffer with it. on_eval spans ubatches instead.
     cparams.n_batch           = cparams.n_ctx;
+    cparams.n_ubatch          = n_ubatch;
     cparams.n_threads         = a.i32("-t", default_threads());
     cparams.n_threads_batch   = cparams.n_threads;
     cparams.cb_eval           = on_eval;

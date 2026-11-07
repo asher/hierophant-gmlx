@@ -15,8 +15,9 @@ commands:
            list the residual writers that would be ablated, and why an
            ablation of this arch may be inexact
   capture  MODEL --harmful FILE[,FILE] --harmless FILE[,FILE] -o DIRECTIONS
-           [-ngl N] [-c N] [-t N] [--limit N] [--system TEXT] [--think]
-           [--positions N] [--keep-rows] [--lora ADAPTER [--lora-scale S]]
+           [-ngl N] [-c N] [-ub N] [-t N] [--limit N] [--system TEXT]
+           [--think] [--positions N] [--keep-rows]
+           [--lora ADAPTER [--lora-scale S]]
            mean residual after every block at the first generated position
            (or over the last N prompt tokens); --keep-rows also stores each
            harmless prompt's residuals, for --harmless-pcs
