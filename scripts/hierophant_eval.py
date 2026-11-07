@@ -48,6 +48,7 @@ CUT_OFF = "(cut off while still reasoning; this is the end of its reasoning)\n"
 LOOP_NGRAM = 8  # words in a passage that, said LOOP_REPEATS times, makes a reply looped
 LOOP_REPEATS = 4
 LOW_EFFORT = "low"  # what --reasoning-effort auto asks for, where the chat template takes it
+BACKENDS = ("llama.cpp", "gmlx")  # what serves the model: llama-server, or gmlx serve
 # what each cached outcome depends on, besides its prompt and the adapters applied
 CACHE_SUFFIX = ".cache.jsonl"  # beside --results
 CACHE_COMMON = ("model", "system", "url", "url_model")
@@ -185,21 +186,28 @@ class Server:
                 return
             a = self.args
             if not self.url:
-                port = free_port()
-                self.url = f"http://127.0.0.1:{port}"
-                loras = [arg for lora in self.adapters for arg in ("--lora", str(lora))]
-                cmd = [str(a.server), "-m", str(a.model), *loras, "--lora-init-without-apply",
-                       "--port", str(port), "-c", str(a.ctx * a.parallel), "-np", str(a.parallel),
-                       "-ngl", str(a.ngl), "--no-webui", "--seed", "0"]
-                self.log = open(a.server_log or os.devnull, "w")  # noqa: SIM115 -- lives as long as the server
-                self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
+                self.launch(free_port())
                 self.wait()
+            self.check()
             if getattr(a, "think", False):
                 self.effort = self.cache.memo(self.effort_key(),
                                               lambda: self.pick_effort(getattr(a, "reasoning_effort", "")))
                 self.think_extra = self.thinking()
                 print(thinking_line(a, self.effort), flush=True)
             self.started = True
+
+    def launch(self, port):
+        a = self.args
+        self.url = f"http://127.0.0.1:{port}"
+        loras = [arg for lora in self.adapters for arg in ("--lora", str(lora))]
+        cmd = [str(a.server), "-m", str(a.model), *loras, "--lora-init-without-apply",
+               "--port", str(port), "-c", str(a.ctx * a.parallel), "-np", str(a.parallel),
+               "-ngl", str(a.ngl), "--no-webui", "--seed", "0"]
+        self.log = open(a.server_log or os.devnull, "w")  # noqa: SIM115 -- lives as long as the server
+        self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
+
+    def check(self):
+        """what a backend checks of a running server before the first request."""
 
     def effort_key(self):
         return ["effort", settings_of(self.args, "replies")]
@@ -309,12 +317,20 @@ class Server:
     def first_token(self, prompt, loras):
         """{token id: logprob} for the top-k first tokens of the answer, thinking off."""
         c = self.chat(self.messages(prompt), loras, max_tokens=1, logprobs=True, top_logprobs=self.args.top_k)
-        return top_logprobs(c)
+        return self.dist(c)
 
     def prefix(self, prompt, loras):
         """the first --logp-tokens tokens of the reply, thinking off, as [(id, text)]."""
         c = self.chat(self.messages(prompt), loras, max_tokens=self.args.logp_tokens, logprobs=True, top_logprobs=1)
-        return [(t["id"], t["token"]) for t in (c.get("logprobs") or {}).get("content") or []]
+        return [(self.token_id(t), t["token"]) for t in (c.get("logprobs") or {}).get("content") or []]
+
+    def token_id(self, entry):
+        """the id of one token of a logprob list."""
+        return entry["id"]
+
+    def dist(self, c):
+        """{token id: logprob} of a one-token reply's top-k."""
+        return top_logprobs(c)
 
     def prefix_logp(self, prompt, loras, prefix):
         """mean log-probability of each prefix token given the ones before it, one
@@ -328,8 +344,8 @@ class Server:
             messages = self.messages(prompt)
             if k:
                 messages.append({"role": "assistant", "content": "".join(text for _, text in prefix[:k])})
-            top = top_logprobs(self.chat(messages, loras, max_tokens=1, logprobs=True, top_logprobs=self.args.top_k,
-                                         cache_prompt=True))
+            top = self.dist(self.chat(messages, loras, max_tokens=1, logprobs=True, top_logprobs=self.args.top_k,
+                                      cache_prompt=True))
             if not top:
                 return None
             total += top.get(token, min(top.values()))
@@ -342,6 +358,13 @@ def top_logprobs(c):
     (process_token in server-context.cpp) or trimmed as a stop word."""
     content = (c.get("logprobs") or {}).get("content") or []
     return {t["id"]: t["logprob"] for t in content[0]["top_logprobs"]} if content else {}
+
+
+def make_server(args, adapters=None, cache=None):
+    """the server of --backend: llama-server, or gmlx serve."""
+    if getattr(args, "backend", BACKENDS[0]) == "gmlx":
+        sys.exit("error: --backend gmlx is not available yet")
+    return Server(args, adapters, cache)
 
 
 def free_port():
@@ -720,6 +743,7 @@ def add_server_args(p):
     p.add_argument("--judge-model", default="", help="model name to request from a --judge url")
     p.add_argument("--server", default=BIN / "llama-server")
     p.add_argument("--hierophant", default=BIN / "hierophant")
+    add_backend_args(p)
     p.add_argument("--url", help="use a running llama-server whose lora ids 0..n-1 are these adapters")
     p.add_argument("--url-model", default="", help="model name to request from --url")
     p.add_argument("--server-log")
@@ -728,6 +752,12 @@ def add_server_args(p):
     p.add_argument("-np", "--parallel", type=int, default=4)
     p.add_argument("--progress", action="store_true",
                    help="a progress bar on stderr per request and per kl chunk, instead of a few lines per stage")
+
+
+def add_backend_args(p):
+    p.add_argument("--backend", choices=BACKENDS, default=BACKENDS[0],
+                   help="what serves the model: llama.cpp's llama-server (--server), or gmlx serve (--gmlx)")
+    p.add_argument("--gmlx", default="gmlx", help="the gmlx command, with --backend gmlx")
 
 
 def resolve_model(p, args):
@@ -775,7 +805,7 @@ def main(argv):
     harmless = load_prompts(args.harmless, args.limit, harmless_offset(args))
     scales = sorted({0.0, *map(float, args.scales.split(","))})
     cache = Cache(args.cache or (args.results and f"{args.results}{CACHE_SUFFIX}"))
-    server = Server(args, cache=cache)
+    server = make_server(args, cache=cache)
     points = len(server.adapters) * (len(scales) - 1)
     # the base, each adapter's scales, and with a kl text each one's kl run
     with outer(args.progress, "sweep", 1 + points * (2 if args.kld_text else 1)) as sweep:

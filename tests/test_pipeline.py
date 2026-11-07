@@ -78,6 +78,66 @@ class DefaultOut(unittest.TestCase):
     def test_a_local_file(self):
         self.assertEqual(self.out(("model", "/models/tiny-Q8_0.gguf")), Path("lora") / "tiny-Q8_0")
 
+    def test_gmlx_runs_get_their_own(self):
+        self.assertEqual(self.out(("hf_repo", "unsloth/Qwen3.5-9B-GGUF:Q4_K_M"), ("backend", "gmlx")),
+                         Path("lora") / "unsloth--Qwen3.5-9B-GGUF--Q4_K_M--gmlx")
+        self.assertEqual(self.out(("model", "/models/tiny-Q8_0.gguf"), ("backend", "gmlx")),
+                         Path("lora") / "tiny-Q8_0--gmlx")
+        self.assertEqual(self.out(("model", "/models/tiny-Q8_0.gguf"), ("backend", "llama.cpp")),
+                         Path("lora") / "tiny-Q8_0")
+
+
+class Backend(unittest.TestCase):
+    """a run's outputs belong to the backend that made them: changing --backend reruns
+    everything, while --gmlx, like --server, only says how to run."""
+
+    def check(self, out, *argv):
+        import contextlib
+        import io
+
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from hierophant_pipeline import Run, check_config, parse_args
+
+        args = parse_args(["-m", str(TIED), "--out", str(out), "--indices", "15", *argv])
+        r = Run(args)
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            check_config(r, args)
+        return r, printed.getvalue()
+
+    def finished(self, r):
+        for step in STEPS:
+            (r.done / step).touch()
+
+    def test_steps_are_passed_the_backend(self):
+        r, _ = self.check(tmpdir(self.addCleanup), "--backend", "gmlx", "--gmlx", "/opt/gmlx")
+        flags = list(map(str, r.serve()))
+        self.assertEqual(flags[flags.index("--backend") + 1], "gmlx")
+        self.assertEqual(flags[flags.index("--gmlx") + 1], "/opt/gmlx")
+
+    def test_a_run_from_before_the_backend_option_ran_on_llama_cpp(self):
+        out = tmpdir(self.addCleanup)
+        r, _ = self.check(out)
+        self.finished(r)
+        config = json.loads((out / "config.json").read_text())
+        self.assertEqual(config["backend"], "llama.cpp")
+        self.assertNotIn("gmlx", config)
+        del config["backend"]
+        (out / "config.json").write_text(json.dumps(config))
+        _, printed = self.check(out)
+        self.assertNotIn("rerunning", printed)
+        self.assertTrue(all((r.done / step).exists() for step in STEPS))
+        _, printed = self.check(out, "--backend", "gmlx")
+        self.assertIn("backend changed; rerunning from filter", printed)
+        self.assertFalse(any((r.done / step).exists() for step in STEPS))
+
+    def test_another_gmlx_command_reruns_nothing(self):
+        out = tmpdir(self.addCleanup)
+        r, _ = self.check(out, "--backend", "gmlx")
+        self.finished(r)
+        _, printed = self.check(out, "--backend", "gmlx", "--gmlx", "/opt/gmlx")
+        self.assertNotIn("rerunning", printed)
+
 
 class Pipeline(unittest.TestCase):
     @classmethod

@@ -21,10 +21,10 @@ from hierophant_eval import (
     OFF,
     Cache,
     Judge,
-    Server,
     add_server_args,
     cached,
     load_prompts,
+    make_server,
     progress_map,
     resolve_model,
 )
@@ -72,7 +72,7 @@ def main(argv):
     args = parse_args(argv)
     manifest = Manifest(args)
     cache = Cache(Path(args.out_dir) / CACHE_NAME)
-    server = Server(args, [args.lora] if args.lora else [], cache)
+    server = make_server(args, [args.lora] if args.lora else [], cache)
     under = {"lora": Path(args.lora).name, "lora_scale": args.lora_scale} if args.lora else {}
     try:
         with ThreadPoolExecutor(args.parallel) as pool:

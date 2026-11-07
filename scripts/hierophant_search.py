@@ -19,7 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gguf_lite import Reader
-from hierophant_eval import OFF, Judge, Server, add_server_args, load_prompts, resolve_model, saved, score
+from hierophant_eval import OFF, Judge, add_server_args, load_prompts, make_server, resolve_model, saved, score
 
 # groups weighted flat, as one layer-free weight: the embedding.
 FLAT = ("embd", "token_embd")
@@ -276,7 +276,7 @@ def main(argv):
         resummarize(args, parts)
         return
     prompts = tuple(load_prompts(f, args.limit, args.offset) for f in (args.harmful, args.harmless))
-    server = Server(args)
+    server = make_server(args)
     s = Search(args, server, parts)
     try:
         with ThreadPoolExecutor(args.parallel) as pool:

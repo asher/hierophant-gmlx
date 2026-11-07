@@ -36,12 +36,13 @@ SCRIPTS = ROOT / "scripts"
 BIN = ROOT / "build" / "bin"
 DATA = ROOT / "data"
 sys.path.insert(0, str(SCRIPTS))
-from hierophant_eval import add_model_args, model_flags, pick
+from hierophant_eval import BACKENDS, add_backend_args, add_model_args, model_flags, pick
 from progress import CLEAR, COUNT, around, fit
 
 STEPS = ["filter", "capture", "split", "search", "build", "residual", "confirm", "think", "summary"]
-# options that say how to run, not what to make: changing them needs no --from.
-RUNTIME = {"from_step", "ngl", "parallel", "server", "perplexity", "hierophant", "offline", "progress"}
+# options that say how to run, not what to make: changing them needs no --from. --backend is not
+# one: a step's outputs under one runtime are never reused under the other.
+RUNTIME = {"from_step", "ngl", "parallel", "server", "perplexity", "hierophant", "offline", "progress", "gmlx"}
 # the first step that reads each option; a change to any other reruns everything.
 # split and search do nothing with --screen, so its builds start over at split too.
 AFFECTS = {
@@ -101,7 +102,7 @@ class Run:
     def serve(self, max_tokens=None):
         a = self.a
         return ["-ngl", a.ngl, "-np", a.parallel, "--server", a.server, "--hierophant", a.hierophant,
-                "--max-tokens", max_tokens or a.max_tokens]
+                "--backend", a.backend, "--gmlx", a.gmlx, "--max-tokens", max_tokens or a.max_tokens]
 
     def sh(self, step, *cmd):
         """run a command, streaming its output to the step's log and, with echo, the terminal;
@@ -383,7 +384,8 @@ def check_config(r, args):
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items() if k not in RUNTIME}
     start = args.from_step
     if path.exists() and not start:
-        old = json.loads(path.read_text())
+        # a run from before --backend existed ran on llama.cpp
+        old = {"backend": BACKENDS[0], **json.loads(path.read_text())}
         # an option only one side knows is one added or removed since; it changed no output
         changed = sorted(k for k in set(old) & set(config) if old[k] != config[k])
         if changed:
@@ -396,11 +398,14 @@ def check_config(r, args):
 
 
 def default_out(args):
-    """lora/<org>--<repo>[--<quant or file stem>], or lora/<file stem> for -m."""
+    """lora/<org>--<repo>[--<quant or file stem>], or lora/<file stem> for -m, with --gmlx
+    after it on gmlx, so runs on the two backends never overwrite each other."""
+    backend = getattr(args, "backend", BACKENDS[0])
+    tail = [] if backend == BACKENDS[0] else [backend]
     if not args.hf_repo:
-        return OUT / Path(args.model).name.removesuffix(".gguf")
+        return OUT / "--".join([Path(args.model).name.removesuffix(".gguf"), *tail])
     repo, _, tag = args.hf_repo.partition(":")
-    parts = [repo.replace("/", "--"), Path(args.hf_file).name.removesuffix(".gguf") if args.hf_file else tag]
+    parts = [repo.replace("/", "--"), Path(args.hf_file).name.removesuffix(".gguf") if args.hf_file else tag, *tail]
     return OUT / "--".join(p for p in parts if p)
 
 
@@ -463,6 +468,7 @@ def parse_args(argv):
     g.add_argument("--server", default=BIN / "llama-server")
     g.add_argument("--perplexity", default=BIN / "llama-perplexity")
     g.add_argument("--hierophant", default=BIN / "hierophant")
+    add_backend_args(g)
     if "--screen" in argv:
         p.set_defaults(**SCREEN)
     args = p.parse_args(argv)

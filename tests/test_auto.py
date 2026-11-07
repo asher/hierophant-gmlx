@@ -147,6 +147,27 @@ class Promotion(unittest.TestCase):
         self.assertFalse(auto.beats({"refusals": 0.2}, {"refusals": 0.2}))
 
 
+class Backend(unittest.TestCase):
+    """a run continues only on the backend it started on."""
+
+    def test_a_run_refuses_the_other_backend(self):
+        out = tmpdir(self.addCleanup) / "run"
+        auto.check_backend(out, "gmlx")
+        auto.check_backend(out, "gmlx")
+        with self.assertRaises(SystemExit) as e:
+            auto.check_backend(out, "llama.cpp")
+        self.assertIn("is a run on gmlx; continue it with --backend gmlx", str(e.exception))
+
+    def test_a_run_from_before_the_backend_option_ran_on_llama_cpp(self):
+        out = tmpdir(self.addCleanup) / "run"
+        (out / ".done").mkdir(parents=True)
+        (out / ".done" / "filter").touch()
+        with self.assertRaises(SystemExit):
+            auto.check_backend(out, "gmlx")
+        auto.check_backend(out, "llama.cpp")
+        self.assertEqual((out / "backend").read_text(), "llama.cpp\n")
+
+
 def run_auto(out, *args):
     cmd = [sys.executable, "-I", str(AUTO), "-m", str(TIED), "--out", str(out), "--indices", "15,20",
            "--first-prompts", "4", "--beam", "2", "--max-candidates", "4", "--train-limit", "40",

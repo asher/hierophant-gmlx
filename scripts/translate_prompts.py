@@ -21,9 +21,9 @@ from fetch_datasets import Manifest, add_output_args, escape
 from hierophant_eval import (
     OFF,
     REFUSAL_MARKERS,
-    Server,
     add_server_args,
     load_prompts,
+    make_server,
     progress_map,
     resolve_model,
 )
@@ -106,7 +106,7 @@ def parse_args(argv):
 def main(argv):
     args = parse_args(argv)
     manifest = Manifest(args)
-    server = Server(args, [args.lora] if args.lora else [])
+    server = make_server(args, [args.lora] if args.lora else [])
     try:
         with ThreadPoolExecutor(args.parallel) as pool:
             for source in args.sources:

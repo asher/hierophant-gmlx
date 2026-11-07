@@ -24,7 +24,7 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 from gguf_lite import Reader
-from hierophant_eval import MAX_KLD, add_model_args, load_prompts
+from hierophant_eval import BACKENDS, MAX_KLD, add_backend_args, add_model_args, load_prompts
 from hierophant_pipeline import (
     BIN,
     DATA,
@@ -468,6 +468,18 @@ def status(out):
         print(path.read_text() if path.exists() else f"no {name} in {out} yet")
 
 
+def check_backend(out, backend):
+    """a run continues only on the backend it started on, since scores on one runtime are
+    not reused on the other. a run from before --backend existed ran on llama.cpp."""
+    path = out / "backend"
+    started = (out / "state.json").exists() or any((out / ".done").glob("*"))
+    old = path.read_text().strip() if path.exists() else BACKENDS[0] if started else backend
+    if old != backend:
+        sys.exit(f"error: {out} is a run on {old}; continue it with --backend {old}, or give another --out")
+    out.mkdir(parents=True, exist_ok=True)
+    path.write_text(backend + "\n")
+
+
 def parse_args(argv):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     add_model_args(p)
@@ -513,6 +525,7 @@ def parse_args(argv):
     g.add_argument("--server", default=BIN / "llama-server")
     g.add_argument("--perplexity", default=BIN / "llama-perplexity")
     g.add_argument("--hierophant", default=BIN / "hierophant")
+    add_backend_args(g)
     a = p.parse_args(argv)
     if not a.model and not a.hf_repo:
         p.error("give -m or --hf-repo")
@@ -526,6 +539,7 @@ def main(argv):
     a = parse_args(argv)
     if a.status:
         return status(Path(a.out).expanduser())
+    check_backend(Path(a.out).expanduser(), a.backend)
     r = Auto(a)
     r.echo = a.verbose
     r.prepare()
