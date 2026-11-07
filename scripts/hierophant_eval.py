@@ -666,6 +666,16 @@ def gmlx_version(command):
     return lines[0] if p.returncode == 0 and lines else "gmlx of unknown version"
 
 
+def probe_gmlx(command, sub, version=None):
+    """exit naming the fix unless this gmlx has the command `gmlx sub`, which an old one lacks."""
+    try:
+        p = subprocess.run([command, sub, "--help"], capture_output=True, text=True, check=False)
+    except OSError as e:
+        sys.exit(f"error: cannot run gmlx ({command}): {e}; install gmlx or pass --gmlx PATH")
+    if p.returncode != 0:
+        sys.exit(f"error: {version or gmlx_version(command)} ({command}) has no gmlx {sub}; upgrade gmlx")
+
+
 def make_server(args, adapters=None, cache=None):
     """the server of --backend: llama-server, or gmlx serve."""
     kind = GmlxServer if getattr(args, "backend", BACKENDS[0]) == "gmlx" else Server

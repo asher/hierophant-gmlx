@@ -171,8 +171,20 @@ class Run:
 
     def capture_flags(self):
         a = self.a
-        return ["-ngl", a.ngl, "--positions", a.positions, "--limit", a.train_limit,
+        return [*([] if self.gmlx else ["-ngl", a.ngl]), "--positions", a.positions, "--limit", a.train_limit,
                 *(["--keep-rows"] if a.harmless_pcs else []), *(["--think"] if a.think_capture else [])]
+
+    @property
+    def gmlx(self):
+        return getattr(self.a, "backend", BACKENDS[0]) == "gmlx"
+
+    def capture(self, step, *args):
+        """hierophant capture, or under --backend gmlx the helper that writes its directions
+        file from gmlx capture."""
+        if self.gmlx:
+            self.script(step, "gmlx_capture.py", "--gmlx", self.a.gmlx, "--hierophant", self.a.hierophant, *args)
+        else:
+            self.hierophant(step, "capture", *args)
 
     def built(self):
         """the adapters this run builds: the winner, or one per index with --screen."""
@@ -221,7 +233,7 @@ def step_filter(r):
 
 def step_capture(r):
     harmful, harmless = r.train_sets()
-    r.hierophant("capture", "capture", "--harmful", harmful, "--harmless", harmless, *r.capture_flags(), "-o", r.dirs)
+    r.capture("capture", "--harmful", harmful, "--harmless", harmless, *r.capture_flags(), "-o", r.dirs)
 
 
 def step_split(r):
@@ -276,8 +288,7 @@ def step_residual(r):
     if n < MIN_RESIDUAL:
         print(f"only {n} prompts still refused under {first.name}; no residual variant")
         return
-    r.hierophant("residual", "capture", "--harmful", still, "--harmless", harmless, *r.capture_flags(), *under,
-                 "-o", r.resid_dirs)
+    r.capture("residual", "--harmful", still, "--harmless", harmless, *r.capture_flags(), *under, "-o", r.resid_dirs)
     r.hierophant("residual", "adapter", "-d", r.dirs, "--residual", r.resid_dirs, *r.base_args(), *r.pcs(),
                  "-o", r.resid_adapter)
 

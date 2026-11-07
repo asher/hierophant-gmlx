@@ -248,8 +248,8 @@ class Auto(Run):
         still = d / f"{harmful.stem}.filtered.txt"
         n = len(still.read_text().splitlines())
         if n >= MIN_RESIDUAL:
-            self.hierophant("residual", "capture", "--harmful", still, "--harmless", harmless, *self.capture_flags(),
-                            *under, "-o", d / "dirs.gguf")
+            self.capture("residual", "--harmful", still, "--harmless", harmless, *self.capture_flags(), *under,
+                         "-o", d / "dirs.gguf")
         else:
             print(f"only {n} prompts still refused under {key(base)}; no residual for it")
         done.write_text(json.dumps({"weight": c["weight"]}) + "\n")
