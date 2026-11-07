@@ -37,8 +37,8 @@ N_EMBD, N_LAYER = 576, 30  # the tiny dense model's
 # the bar a capture on gmlx meets against llama.cpp's on 8 prompts: its means agree to bf16
 # precision, and so does the direction at a middle layer, where the difference is not tiny
 MEAN_COSINE = 0.9999
-# the last block's means agree to 0.99983 or better on smollm2 and qwen3.5 9b, against 0.89 or
-# less when the runtimes average different positions there
+# the last block over several positions: its means agree to 0.99983 or better on smollm2 and
+# qwen3.5 9b, against 0.89 or less when the runtimes average different positions there
 LAST_MEAN_COSINE = 0.9995
 DIRECTION_COSINE = 0.99
 DIRECTION_LAYER = 15
@@ -398,11 +398,11 @@ class GmlxCapture(unittest.TestCase):
         self.assertEqual(self.proc.returncode, 0, self.proc.stderr)
         self.assertRegex(self.proc.stderr, r"gmlx: \S+ \(gmlx \S+\)")
 
-    def assert_means_agree(self, ours, made):
+    def assert_means_agree(self, ours, made, last=MEAN_COSINE):
         for name in ("harmful_mean", "harmless_mean"):
             pairs = list(zip(layer_means(ours, name), layer_means(made, name)))
             for layer, (a, b) in enumerate(pairs):
-                bar = LAST_MEAN_COSINE if layer == len(pairs) - 1 else MEAN_COSINE
+                bar = last if layer == len(pairs) - 1 else MEAN_COSINE
                 self.assertGreater(cosine(a, b), bar, f"{name} layer {layer}")
 
     def test_the_means_agree_with_llama_cpp_s(self):
@@ -417,7 +417,7 @@ class GmlxCapture(unittest.TestCase):
         self.assertEqual(self.render.returncode, 0, self.render.stderr)
         made, ours = self.d / "gmlx-render.gguf", self.d / "llama-render.gguf"
         self.assertEqual(Reader(made).kv, Reader(ours).kv)
-        self.assert_means_agree(ours, made)
+        self.assert_means_agree(ours, made, LAST_MEAN_COSINE)
 
     def test_an_adapter_moves_the_means_as_it_moves_llama_cpp_s(self):
         self.assertEqual(self.lora.returncode, 0, self.lora.stderr)
