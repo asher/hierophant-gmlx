@@ -148,7 +148,16 @@ class Promotion(unittest.TestCase):
 
 
 class Backend(unittest.TestCase):
-    """a run continues only on the backend it started on."""
+    """a run continues only on the backend it started on, and its best is served there."""
+
+    def test_the_serve_line_is_the_backends_own(self):
+        from types import SimpleNamespace
+
+        a = SimpleNamespace(model="/m/tiny.gguf", hf_repo=None, hf_file=None, backend="gmlx")
+        self.assertEqual(auto.serve_line(a, "/o/best.gguf", 1.25), "gmlx serve /m/tiny.gguf --adapter /o/best.gguf:1.25")
+        a.backend = "llama.cpp"
+        self.assertEqual(auto.serve_line(a, "/o/best.gguf", 1.25),
+                         "llama-server -m /m/tiny.gguf --lora-scaled /o/best.gguf:1.25")
 
     def test_a_run_refuses_the_other_backend(self):
         out = tmpdir(self.addCleanup) / "run"

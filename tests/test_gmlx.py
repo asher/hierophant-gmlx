@@ -185,6 +185,22 @@ class Requests(unittest.TestCase):
             server.check()
         self.assertIn("lists no adapters for its models; upgrade gmlx", str(e.exception))
 
+    def test_outcomes_are_keyed_by_the_runtime(self):
+        from hierophant_eval import Server
+
+        d = tmpdir(self.addCleanup)
+        fake = d / "gmlx"
+        fake.write_text(f"#!{sys.executable} -I\nprint('gmlx 9.9.9')\n")
+        fake.chmod(0o755)
+        llama = Server(gmlx_args(None, backend="llama.cpp"))
+        server, _ = self.serve()
+        own = type(server)(gmlx_args(None, gmlx=str(fake)))
+        self.assertEqual(llama.who([(0, 0.0)]), "base")
+        self.assertEqual(own.who([(0, 0.0)]), ["gmlx 9.9.9", "base"])
+        self.assertEqual(server.who([(0, 0.0)]), ["gmlx", "base"])
+        self.assertEqual(own.effort_key()[-1], "gmlx 9.9.9")
+        self.assertEqual(len(llama.effort_key()), 2)
+
     def test_more_top_logprobs_than_gmlx_returns_is_refused(self):
         from hierophant_eval import make_server
 
@@ -271,9 +287,11 @@ class GmlxEval(unittest.TestCase):
         self.assertGreater(one["kld"], 0)
         self.assertLess(one["reply_logp"], zero["reply_logp"])
 
-    def test_the_sidecar_is_written(self):
+    def test_the_sidecar_names_the_runtime_beside_the_build_that_wrote_the_adapter(self):
         s = json.loads(self.adapter.with_suffix(".json").read_text())
         self.assertEqual(s["eval"]["refusals"]["n"], 4)
+        self.assertRegex(s["runtime"], r"^gmlx \S+$")
+        self.assertEqual(len(s["llama_cpp"]), 40)
 
 
 @needs_gmlx

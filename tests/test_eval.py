@@ -103,6 +103,7 @@ class Eval(unittest.TestCase):
         self.assertIn("test n=6", s["eval"]["kld"]["set"])
         self.assertIn(s["scale"], [0.0, 1.0])
         self.assertEqual(len(s["llama_cpp"]), 40)
+        self.assertNotIn("runtime", s)
 
 
 class ForeignAdapter(unittest.TestCase):

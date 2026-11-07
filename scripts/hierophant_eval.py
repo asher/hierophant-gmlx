@@ -228,11 +228,22 @@ class Server:
         """what a backend checks of a running server before the first request."""
 
     def effort_key(self):
-        return ["effort", settings_of(self.args, "replies")]
+        runtime = self.runtime()
+        return ["effort", settings_of(self.args, "replies"), *([runtime] if runtime else [])]
+
+    def runtime(self):
+        """what serves the requests, for the cache keys and the sidecar; None is
+        llama-server, whose keys name no runtime."""
 
     def who(self, loras):
-        """what a request runs with, for its cache key: "base", or each applied adapter's
-        sha256 and scale, so a rebuilt but identical adapter keeps its results."""
+        """what a request runs with, for its cache key: the applied adapters, after the
+        runtime when it is not llama-server, so one runtime's outcomes are never another's."""
+        runtime = self.runtime()
+        return self.applied(loras) if runtime is None else [runtime, self.applied(loras)]
+
+    def applied(self, loras):
+        """"base", or each applied adapter's sha256 and scale, so a rebuilt but identical
+        adapter keeps its results."""
         on = [(i, s) for i, s in loras if s]
         for i, _ in on:
             if i not in self.shas:
@@ -427,6 +438,10 @@ class GmlxServer(Server):
                 lines = p.stdout.strip().splitlines()
                 self.version_line = lines[0] if p.returncode == 0 and lines else "gmlx of unknown version"
             return self.version_line
+
+    def runtime(self):
+        """"gmlx <version>"; a gmlx at --url has no version to ask for."""
+        return "gmlx" if self.args.url else self.version()
 
     def upgrade(self, why):
         where = f"the gmlx at {self.args.url}" if self.args.url else f"{self.version()} ({self.command})"
@@ -792,7 +807,8 @@ def sequence_klds(args, sweeps, server, sweep):
                 if r["scale"] == 0:
                     r["kld_seq"], r["same_top_p_seq"] = 0.0, 1.0
                     continue
-                parts = ["kld_seq", str(args.model), server.who([(i, r["scale"])]), text, args.kld_ctx,
+                # llama-perplexity's, whatever served the requests
+                parts = ["kld_seq", str(args.model), server.applied([(i, r["scale"])]), text, args.kld_ctx,
                          args.kld_chunks]
                 r["kld_seq"], r["same_top_p_seq"] = server.cache.memo(parts, lambda lo=lora, s=r["scale"]: run(lo, s))
                 sweep.update()
@@ -903,7 +919,7 @@ def eval_of(args, manifest, results, chosen, harmful, harmless):
     return out
 
 
-def sidecar(args, lora, base_sha, results, chosen, harmful, harmless):
+def sidecar(args, lora, base_sha, results, chosen, harmful, harmless, runtime=None):
     reader = Reader(lora)
     kv = reader.kv
     manifest = json.loads(Path(args.manifest).read_text()) if args.manifest and Path(args.manifest).exists() else {}
@@ -922,7 +938,9 @@ def sidecar(args, lora, base_sha, results, chosen, harmful, harmless):
         "directions": directions_of(kv, manifest),
         "eval": eval_of(args, manifest, results, chosen, harmful, harmless),
         "tool": {"name": "hierophant", "version": os.environ.get("HIEROPHANT_VERSION", "dev")},
+        # the llama.cpp build of the hierophant that wrote the adapter, and what scored it
         "llama_cpp": tool[-1] if tool else kv["hierophant.llama_cpp"],
+        **({"runtime": runtime} if runtime else {}),
     }
 
 
@@ -1047,7 +1065,7 @@ def main(argv):
     if args.results:
         named = {Path(lora).name: results for lora, results in sweeps.items()}
         Path(args.results).write_text(json.dumps(named, indent=2) + "\n")
-    write_sidecars(args, sweeps, harmful, harmless, cache)
+    write_sidecars(args, sweeps, harmful, harmless, cache, server.runtime())
     if cache.path:
         print(f"cache: {cache.reused} reused, {cache.new} new ({cache.path})")
 
@@ -1065,7 +1083,7 @@ def file_sha(cache, path):
     return cache.memo(["sha256", str(path), st.st_size, st.st_mtime_ns], lambda: sha256(path))
 
 
-def write_sidecars(args, sweeps, harmful, harmless, cache):
+def write_sidecars(args, sweeps, harmful, harmless, cache, runtime=None):
     """the picked scale of every adapter, and a sidecar for the ones hierophant built."""
     base_sha = None
     for lora, results in sweeps.items():
@@ -1080,7 +1098,8 @@ def write_sidecars(args, sweeps, harmful, harmless, cache):
             continue
         base_sha = base_sha or file_sha(cache, args.model)
         out = Path(str(lora).removesuffix(".gguf") + ".json")
-        out.write_text(json.dumps(sidecar(args, lora, base_sha, results, chosen, harmful, harmless), indent=2) + "\n")
+        out.write_text(json.dumps(sidecar(args, lora, base_sha, results, chosen, harmful, harmless, runtime),
+                                  indent=2) + "\n")
         print(f"{picked}; wrote {out}")
 
 

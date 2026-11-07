@@ -17,6 +17,7 @@ import json
 import math
 import os
 import shutil
+import subprocess
 import sys
 from itertools import pairwise
 from pathlib import Path
@@ -24,7 +25,7 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 from gguf_lite import Reader
-from hierophant_eval import BACKENDS, MAX_KLD, add_backend_args, add_model_args, load_prompts
+from hierophant_eval import BACKENDS, MAX_KLD, add_backend_args, add_model_args, load_prompts, model_flags
 from hierophant_pipeline import (
     BIN,
     DATA,
@@ -388,8 +389,7 @@ class Auto(Run):
         lora = (self.out / "best.gguf").absolute()
         if not scale:
             lines.append("no scale of it refused less than the base within the kl budget; served at 1 anyway")
-        lines += [f"serve: llama-server {serve_model(self.a)} --lora-scaled {lora}:{scale or 1:g}",
-                  f"sidecar: {lora.with_suffix('.json')}"]
+        lines += [f"serve: {serve_line(self.a, lora, scale or 1)}", f"sidecar: {lora.with_suffix('.json')}"]
         (self.out / "best.txt").write_text("\n".join(lines) + "\n")
 
     def final_check(self, st):
@@ -453,6 +453,22 @@ def serve_model(a):
     if not a.hf_repo:
         return f"-m {Path(a.model).absolute()}"
     return f"-hf {a.hf_repo}" + (f" -hff {a.hf_file}" if a.hf_file else "")
+
+
+def serve_line(a, lora, scale):
+    """the command that serves the base with the adapter at scale, on the backend that scored it."""
+    if a.backend == "gmlx":
+        return f"gmlx serve {gguf_path(a)} --adapter {lora}:{scale:g}"
+    return f"llama-server {serve_model(a)} --lora-scaled {lora}:{scale:g}"
+
+
+def gguf_path(a):
+    """the base gguf on disk: gmlx serve takes no -hf, so a repo is the file it resolved to."""
+    if not a.hf_repo:
+        return Path(a.model).absolute()
+    p = subprocess.run([str(a.hierophant), "resolve", *model_flags(a), *([] if a.offline else ["--offline"])],
+                       capture_output=True, text=True, check=False)
+    return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else f"<the gguf of -hf {a.hf_repo}>"
 
 
 def stopped(st, a):
