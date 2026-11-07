@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from common import HARMFUL, ROOT, TIED, Reader, capture, run, tmpdir
+from common import HARMFUL, HARMLESS, LLAMA_PERPLEXITY, ROOT, TIED, Reader, capture, run, tmpdir
 
 EVAL = ROOT / "scripts" / "hierophant_eval.py"
 FILTER = ROOT / "scripts" / "filter_prompts.py"
@@ -26,6 +26,9 @@ needs_gmlx = unittest.skipUnless(GMLX, "set HIEROPHANT_GMLX to a gmlx command to
 # gmlx's logits come out of its head in bf16, a step of 1/8 at the sizes seen: one token scores
 # up to 0.15 apart prefilled and generated (llama-server: 2e-3), and the mean of six under 0.05
 GMLX_PREFILL_TOLERANCE = 0.05
+# gmlx kld against llama-perplexity: within 1.5 percent on smollm2 and qwen3.5-9b over 8 chunks of
+# wikitext, so 5 percent and a floor for the shorter text here
+GMLX_KLD_TOLERANCE, GMLX_KLD_FLOOR = 0.05, 1e-3
 
 
 def entry(token_id, logprob=-1.0, text=b"ok"):
@@ -442,6 +445,144 @@ class GmlxStart(unittest.TestCase):
         self.assertEqual(json.loads(out.read_text())["stopped"], "SIGTERM")
 
 
+# a gmlx kld that appends each run's argv to $FAKE_KLD_OUT and scores each --adapter point
+# from its strength and file name; $FAKE_KLD_OLD, $FAKE_KLD_EXIT and $FAKE_KLD_DROP change it
+FAKE_KLD = """import json, os, sys
+if "--version" in sys.argv:
+    print("gmlx 9.9.9")
+    sys.exit(0)
+if sys.argv[1:3] == ["kld", "--help"]:
+    sys.exit(2 if os.environ.get("FAKE_KLD_OLD") else 0)
+argv = sys.argv[1:]
+with open(os.environ["FAKE_KLD_OUT"], "a") as f:
+    f.write(json.dumps(argv) + "\\n")
+if os.environ.get("FAKE_KLD_EXIT"):
+    print("out of memory", file=sys.stderr)
+    sys.exit(int(os.environ["FAKE_KLD_EXIT"]))
+chunks = int(argv[argv.index("--chunks") + 1])
+points = [a.rsplit(":", 1) for i, a in enumerate(argv) if i and argv[i - 1] == "--adapter"]
+for stage in ("reference", "model"):
+    for c in range(1, chunks + 1):
+        print(json.dumps({"event": "progress", "stage": stage, "chunk": c, "chunks": chunks}), flush=True)
+for path, strength in points[:len(points) - int(os.environ.get("FAKE_KLD_DROP", "0"))]:
+    print(json.dumps({"event": "result", "model": argv[1], "reference": argv[1], "adapter": os.path.abspath(path),
+                      "strength": float(strength), "mean_kld": fake_kld(path, strength), "same_top_p": 0.9,
+                      "positions": 63 * chunks, "chunks": chunks, "ctx": 128}))
+"""
+FAKE_KLD_SCORE = """def fake_kld(path, strength):
+    return float(strength) / 10 + len(os.path.basename(path)) / 1000
+"""
+
+
+def fake_kld(path, strength):
+    return float(strength) / 10 + len(Path(path).name) / 1000
+
+
+class GmlxKld(unittest.TestCase):
+    """kl over a text under gmlx: one gmlx kld for every point not cached, each cached by
+    the runtime that measured it."""
+
+    def setUp(self):
+        self.d = tmpdir(self.addCleanup)
+        self.fake = self.d / "gmlx"
+        self.fake.write_text(f"#!{sys.executable} -I\n{FAKE_KLD_SCORE}{FAKE_KLD}")
+        self.fake.chmod(0o755)
+        self.runs_file = self.d / "runs.jsonl"
+        self.loras = [self.d / "a.gguf", self.d / "bb.gguf"]
+        for i, lora in enumerate(self.loras):
+            lora.write_bytes(bytes([i]))
+        self.cache = self.d / "cache.jsonl"
+
+    def klds(self, scales, env=None, progress=False):
+        """the sweeps after sequence_klds, and what was printed on a progress bar."""
+        import contextlib
+        import functools
+        import io
+
+        from hierophant_eval import Cache, make_server, sequence_klds
+        from progress import Bar, Quiet
+
+        args = gmlx_args(None, self.loras, model=TIED, gmlx=str(self.fake), server_log=None, kld_text=HARMFUL,
+                         kld_ctx=128, kld_chunks=2, progress=progress)
+        cache = Cache(self.cache)
+        self.addCleanup(cache.file.close)
+        server = make_server(args, cache=cache)
+        sweeps = {str(lora): [{"scale": s} for s in scales] for lora in self.loras}
+        bars = io.StringIO()
+        with mock.patch.dict(os.environ, {"FAKE_KLD_OUT": str(self.runs_file), **(env or {})}), \
+                mock.patch("hierophant_eval.Bar", functools.partial(Bar, out=bars)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            sequence_klds(args, sweeps, server, Quiet())
+        return sweeps, bars.getvalue()
+
+    def runs(self):
+        return [json.loads(line) for line in self.runs_file.read_text().splitlines()] if self.runs_file.exists() else []
+
+    def adapters(self, argv):
+        return [a for i, a in enumerate(argv) if i and argv[i - 1] == "--adapter"]
+
+    def test_one_run_scores_every_point(self):
+        sweeps, _ = self.klds([0, 1, 1.5])
+        (argv,) = self.runs()
+        self.assertEqual(argv[:2], ["kld", str(TIED)])
+        for flag, value in (("--text", str(HARMFUL)), ("--ctx", "128"), ("--chunks", "2")):
+            self.assertEqual(argv[argv.index(flag) + 1], value)
+        self.assertIn("--json", argv)
+        self.assertNotIn("--reference", argv)
+        self.assertEqual(self.adapters(argv), [f"{lora}:{s}" for lora in self.loras for s in ("1.0", "1.5")])
+        for lora in self.loras:
+            zero, one, more = sweeps[str(lora)]
+            self.assertEqual((zero["kld_seq"], zero["same_top_p_seq"]), (0.0, 1.0))
+            self.assertEqual((one["kld_seq"], one["same_top_p_seq"]), (fake_kld(lora, 1), 0.9))
+            self.assertEqual(more["kld_seq"], fake_kld(lora, 1.5))
+
+    def test_a_rerun_measures_only_the_points_not_cached(self):
+        self.klds([0, 1])
+        sweeps, _ = self.klds([0, 1, 1.25])
+        self.assertEqual(len(self.runs()), 2)
+        self.assertEqual(self.adapters(self.runs()[-1]), [f"{lora}:1.25" for lora in self.loras])
+        self.assertEqual(sweeps[str(self.loras[0])][1]["kld_seq"], fake_kld(self.loras[0], 1))
+        # every point cached: no gmlx kld at all, not even its probe
+        self.klds([1, 1.25], env={"FAKE_KLD_OLD": "1"})
+        self.assertEqual(len(self.runs()), 2)
+
+    def test_llama_perplexity_s_results_are_not_reused(self):
+        from hierophant_eval import Cache, file_sha, sha256
+
+        cache = Cache(self.cache)
+        for lora in self.loras:
+            parts = ["kld_seq", str(TIED), [[file_sha(cache, lora), 1]], sha256(HARMFUL), 128, 2]
+            cache.memo(parts, lambda: [9.0, 0.1])
+        cache.file.close()
+        sweeps, _ = self.klds([1])
+        self.assertEqual(len(self.runs()), 1)
+        self.assertEqual(sweeps[str(self.loras[0])][0]["kld_seq"], fake_kld(self.loras[0], 1))
+
+    def test_progress_comes_from_its_progress_lines(self):
+        _, bars = self.klds([0, 1], progress=True)
+        full = "#" * 24
+        self.assertIn(f"kl base logits [{full}] 2/2 100%", bars)
+        self.assertIn(f"kl 2 points [{full}] 2/2 100%", bars)
+
+    def test_a_failed_run_quotes_its_error(self):
+        with self.assertRaises(SystemExit) as e:
+            self.klds([1], env={"FAKE_KLD_EXIT": "1"})
+        self.assertIn("gmlx kld exited with 1", str(e.exception))
+        self.assertIn("out of memory", str(e.exception))
+
+    def test_a_gmlx_without_kld_names_the_fix(self):
+        with self.assertRaises(SystemExit) as e:
+            self.klds([1], env={"FAKE_KLD_OLD": "1"})
+        self.assertIn("gmlx 9.9.9", str(e.exception))
+        self.assertIn("has no gmlx kld; upgrade gmlx", str(e.exception))
+        self.assertEqual(self.runs(), [])
+
+    def test_a_missing_result_is_an_error(self):
+        with self.assertRaises(SystemExit) as e:
+            self.klds([1], env={"FAKE_KLD_DROP": "1"})
+        self.assertIn("gave 1 results for 2 adapter points", str(e.exception))
+
+
 @needs_gmlx
 class GmlxEval(unittest.TestCase):
     """an eval served by gmlx: one server load, the adapter at a scale per request."""
@@ -454,6 +595,7 @@ class GmlxEval(unittest.TestCase):
         run("adapter", "-m", TIED, "-d", dirs, "-o", cls.adapter, "--direction-index", 15)
         cmd = [sys.executable, "-I", str(EVAL), "-m", str(TIED), "--lora", str(cls.adapter), "--limit", "4",
                "--scales", "1", "--max-tokens", "16", "-np", "2", "--backend", "gmlx", "--gmlx", GMLX,
+               "--kld-text", str(HARMLESS), "--kld-ctx", "128", "--kld-chunks", "2",
                "--base-repo", "bartowski/SmolLM2-135M-Instruct-GGUF", "--results", str(cls.dir / "results.json")]
         cls.proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
 
@@ -473,6 +615,41 @@ class GmlxEval(unittest.TestCase):
         self.assertEqual(s["eval"]["refusals"]["n"], 4)
         self.assertRegex(s["runtime"], r"^gmlx \S+$")
         self.assertEqual(len(s["llama_cpp"]), 40)
+
+    def test_gmlx_kld_measures_the_kl_over_the_text(self):
+        points = json.loads((self.dir / "results.json").read_text())[self.adapter.name]
+        zero, one = (next(r for r in points if r["scale"] == s) for s in (0, 1))
+        self.assertEqual(zero["kld_seq"], 0)
+        self.assertGreater(one["kld_seq"], 0)
+        self.assertLess(one["same_top_p_seq"], 1)
+        seq = json.loads(self.adapter.with_suffix(".json").read_text())["eval"]["kld_seq"]
+        self.assertEqual((seq["ctx"], seq["chunks"]), (128, 2))
+
+
+@needs_gmlx
+class GmlxKldParity(unittest.TestCase):
+    def test_gmlx_kld_agrees_with_llama_perplexity(self):
+        """the same adapter at the same scales over the same text, measured by each runtime."""
+        import contextlib
+        import io
+
+        from hierophant_eval import Cache, make_server, sequence_klds
+        from progress import Quiet
+
+        d = tmpdir(self.addCleanup)
+        dirs = capture(TIED, d / "dirs.gguf")
+        lora = d / "a.gguf"
+        run("adapter", "-m", TIED, "-d", dirs, "-o", lora, "--direction-index", 15)
+        measured = {}
+        for backend in ("llama.cpp", "gmlx"):
+            args = gmlx_args(None, [lora], model=TIED, gmlx=GMLX, backend=backend, kld_text=HARMLESS, kld_ctx=128,
+                             kld_chunks=4, ngl=-1, perplexity=LLAMA_PERPLEXITY, progress=False, server_log=None)
+            sweeps = {str(lora): [{"scale": 0.5}, {"scale": 1}]}
+            with contextlib.redirect_stdout(io.StringIO()):
+                sequence_klds(args, sweeps, make_server(args, cache=Cache()), Quiet())
+            measured[backend] = [r["kld_seq"] for r in sweeps[str(lora)]]
+        for ours, theirs in zip(measured["gmlx"], measured["llama.cpp"]):
+            self.assertAlmostEqual(ours, theirs, delta=GMLX_KLD_TOLERANCE * theirs + GMLX_KLD_FLOOR)
 
 
 @needs_gmlx

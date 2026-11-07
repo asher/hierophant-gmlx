@@ -859,15 +859,33 @@ def chunk_bar(cmd, label, total):
 
 
 def sequence_klds(args, sweeps, server, sweep):
-    """llama-perplexity's kl over every position of --kld-text, added to each sweep point
-    and counted on sweep.
-    each run is cached like a request; the base's logits are only computed for a run that
-    is not (they are too big to keep: every position's whole vocabulary)."""
+    """kl over every position of --kld-text, added to each sweep point and counted on sweep:
+    llama-perplexity's, or gmlx kld's under --backend gmlx.
+    each point is cached like a request. llama-perplexity computes the base's logits only for
+    a run that is not (they are too big to keep: every position's whole vocabulary); gmlx kld
+    scores every point that is not in one run."""
     text = sha256(args.kld_text)
+    gmlx = getattr(args, "backend", BACKENDS[0]) == "gmlx"
+    points = []
+    for i, (lora, results) in enumerate(sweeps.items()):
+        for r in results:
+            if r["scale"] == 0:
+                r["kld_seq"], r["same_top_p_seq"] = 0.0, 1.0
+                continue
+            applied = server.applied([(i, r["scale"])])
+            # the runtime that measured it, which is not always the one that served the requests
+            who = [server.version(), applied] if gmlx else applied
+            points.append((lora, r, ["kld_seq", str(args.model), who, text, args.kld_ctx, args.kld_chunks]))
+    if gmlx:
+        todo = list({json.dumps(parts): (lora, r["scale"], parts) for lora, r, parts in points
+                     if server.cache.get(parts) is None}.values())
+        measured = dict(zip((json.dumps(parts) for *_, parts in todo), gmlx_klds(args, server, todo)))
     with tempfile.TemporaryDirectory(prefix="hierophant-") as d:
         base = Path(d) / "base.kld"
 
-        def run(lora, scale):
+        def run(lora, scale, parts):
+            if gmlx:
+                return measured[json.dumps(parts)]
             if ":" in str(lora):
                 sys.exit(f"error: llama-perplexity cannot load an adapter whose path has a ':' ({lora})")
             if not base.exists():
@@ -876,17 +894,60 @@ def sequence_klds(args, sweeps, server, sweep):
                              "--kl-divergence-base", base, "--kl-divergence")
             return [float(KLD_MEAN.search(out).group(1)), float(KLD_SAME_TOP.search(out).group(1)) / 100]
 
-        for i, (lora, results) in enumerate(sweeps.items()):
-            for r in results:
-                if r["scale"] == 0:
-                    r["kld_seq"], r["same_top_p_seq"] = 0.0, 1.0
-                    continue
-                # llama-perplexity's, whatever served the requests
-                parts = ["kld_seq", str(args.model), server.applied([(i, r["scale"])]), text, args.kld_ctx,
-                         args.kld_chunks]
-                r["kld_seq"], r["same_top_p_seq"] = server.cache.memo(parts, lambda lo=lora, s=r["scale"]: run(lo, s))
-                sweep.update()
-                print(f"{Path(lora).name} scale {r['scale']:g}: kld over {Path(args.kld_text).name} {r['kld_seq']:.4f}")
+        for lora, r, parts in points:
+            r["kld_seq"], r["same_top_p_seq"] = server.cache.memo(
+                parts, lambda lo=lora, s=r["scale"], k=parts: run(lo, s, k))
+            sweep.update()
+            print(f"{Path(lora).name} scale {r['scale']:g}: kld over {Path(args.kld_text).name} {r['kld_seq']:.4f}")
+
+
+def gmlx_klds(args, server, todo):
+    """[mean kld, same top p] of each (adapter, scale, _) of todo, from one gmlx kld over
+    --kld-text with an --adapter per point, the base as the reference. its progress lines
+    count chunks, the reference's and then the points'."""
+    if not todo:
+        return []
+    probe_gmlx(server.command, "kld", server.version())
+    cmd = [server.command, "kld", str(args.model), "--text", str(args.kld_text), "--ctx", str(args.kld_ctx),
+           "--chunks", str(args.kld_chunks), "--json",
+           *[a for lora, scale, _ in todo for a in ("--adapter", f"{lora}:{float(scale)!r}")]]
+    labels = {"reference": "kl base logits", "model": f"kl {len(todo)} point{'s' * (len(todo) > 1)}"}
+    bar, stage, results = None, None, []
+    with tempfile.TemporaryFile("w+") as err:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, text=True)
+        for line in p.stdout:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                print(line, end="", file=sys.stderr)
+                continue
+            if event.get("event") == "result":
+                results.append(event)
+            elif event.get("event") == "progress" and getattr(args, "progress", False):
+                if event["stage"] != stage:
+                    if bar and bar.done < bar.total:
+                        bar.close()
+                    stage = event["stage"]
+                    bar = Bar(labels.get(stage, f"kl {stage}"), event["chunks"])
+                bar.update(event["chunk"] - bar.done)
+                if bar.done == bar.total:
+                    bar.close()
+        code = p.wait()
+        if bar and bar.done < bar.total:
+            bar.close()
+        if code != 0:
+            err.seek(0)
+            tail = "\n".join(err.read().splitlines()[-GMLX_LOG_TAIL:])
+            sys.exit(f"error: gmlx kld exited with {code}:\n{tail}")
+    out = []
+    for (lora, scale, _), r in zip_longest(todo, results):
+        if r is None or lora is None:
+            sys.exit(f"error: gmlx kld gave {len(results)} results for {len(todo)} adapter points")
+        if r.get("adapter") != os.path.abspath(lora) or r.get("strength") != float(scale):
+            sys.exit(f"error: gmlx kld answered for {r.get('adapter')} at {r.get('strength')}, "
+                     f"not {lora} at {scale:g}")
+        out.append([float(r["mean_kld"]), float(r["same_top_p"])])
+    return out
 
 
 def pick(results, max_kld):
