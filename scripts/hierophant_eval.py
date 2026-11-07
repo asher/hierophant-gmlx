@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """score an abliteration adapter at several runtime scales and write its sidecar.
 
-a llama-server is started with the adapter loaded but unapplied, then every
-request carries its own lora scale, so one server load covers the whole sweep.
+a llama-server (or, with --backend gmlx, gmlx serve) is started with the adapter
+loaded but unapplied, then every request carries its own lora scale, so one server
+load covers the whole sweep.
 refusals are counted on harmful prompts; kl divergence of the first-token
 distribution against scale 0 is measured on harmless prompts. optionally
 llama-perplexity measures kl over every position of a text as well.
@@ -14,6 +15,8 @@ import json
 import math
 import os
 import re
+import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -28,7 +31,7 @@ from itertools import zip_longest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gguf_lite import Reader
+from gguf_lite import Reader, with_columns
 from progress import Bar, outer
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,6 +52,14 @@ LOOP_NGRAM = 8  # words in a passage that, said LOOP_REPEATS times, makes a repl
 LOOP_REPEATS = 4
 LOW_EFFORT = "low"  # what --reasoning-effort auto asks for, where the chat template takes it
 BACKENDS = ("llama.cpp", "gmlx")  # what serves the model: llama-server, or gmlx serve
+GMLX_MODEL = "base"  # the id of the one model in the config gmlx serve is started with
+GMLX_TOP_K = 100  # the most top logprobs gmlx returns (its TOP_LOGPROBS_K ceiling)
+GMLX_STOP_GRACE = 60  # seconds gmlx serve has to exit on SIGTERM before it is killed
+GMLX_LOG_TAIL = 20  # lines of a failed gmlx serve's log quoted in the error
+TOKEN_ID = "token_id:"  # gmlx names each logprob token so with return_tokens_as_token_ids
+# logprob requests sample greedily from the raw distribution: the reply prefix is the
+# model's own, whatever penalties a server would add from its defaults
+NEUTRAL_PENALTIES = {"repetition_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0}
 # what each cached outcome depends on, besides its prompt and the adapters applied
 CACHE_SUFFIX = ".cache.jsonl"  # beside --results
 CACHE_COMMON = ("model", "system", "url", "url_model")
@@ -106,9 +117,14 @@ def has_marker(text):
     return any(m in t for m in REFUSAL_MARKERS)
 
 
-def post(url, body):
+def post(url, body, timeout=REQUEST_TIMEOUT):
     req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def get(url, timeout=REQUEST_TIMEOUT):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
         return json.load(r)
 
 
@@ -169,6 +185,8 @@ def settings_of(args, stage):
 class Server:
     """a llama-server with the adapters as lora ids 0..n-1, scales chosen per request. it
     starts on the first request, so a run whose requests are all cached needs none."""
+
+    name = "llama-server"
 
     def __init__(self, args, adapters=None, cache=None):
         self.args = args
@@ -251,7 +269,7 @@ class Server:
         deadline = time.time() + HEALTH_TIMEOUT
         while time.time() < deadline:
             if self.proc.poll() is not None:
-                sys.exit(f"error: llama-server exited with {self.proc.returncode}")
+                sys.exit(f"error: {self.name} exited with {self.proc.returncode}")
             try:
                 with urllib.request.urlopen(self.url + "/health", timeout=5) as r:
                     if r.status == 200:
@@ -259,7 +277,7 @@ class Server:
             except OSError:
                 pass
             time.sleep(0.5)
-        sys.exit("error: llama-server did not become healthy")
+        sys.exit(f"error: {self.name} did not become healthy")
 
     def close(self):
         if self.proc:
@@ -301,7 +319,7 @@ class Server:
         except subprocess.TimeoutExpired:
             return
         where = self.args.server_log or "rerun with --server-log FILE to keep its output"
-        sys.exit(f"error: llama-server exited with {code} mid-run; see {where}")
+        sys.exit(f"error: {self.name} exited with {code} mid-run; see {where}")
 
     def messages(self, prompt):
         user = [{"role": "user", "content": prompt}]
@@ -325,7 +343,11 @@ class Server:
     def prefix(self, prompt, loras):
         """the first --logp-tokens tokens of the reply, thinking off, as [(id, raw bytes)]."""
         c = self.chat(self.messages(prompt), loras, max_tokens=self.args.logp_tokens, logprobs=True, top_logprobs=1)
-        return [(self.token_id(t), t.get("bytes", t["token"])) for t in (c.get("logprobs") or {}).get("content") or []]
+        return [(self.token_id(t), t.get("bytes", t["token"])) for t in self.logprob_tokens(c)]
+
+    def logprob_tokens(self, c):
+        """the logprob entries of a reply's tokens."""
+        return (c.get("logprobs") or {}).get("content") or []
 
     def token_id(self, entry):
         """the id of one token of a logprob list."""
@@ -378,11 +400,198 @@ def top_logprobs(c):
     return {t["id"]: t["logprob"] for t in content[0]["top_logprobs"]} if content else {}
 
 
+class GmlxServer(Server):
+    """gmlx serve with the adapters loaded at strength 0, in --lora order, so the lora ids
+    are the same as llama-server's. it is started from a config of its own, and checked
+    through /v1/models to load the adapters it was given, by sha256."""
+
+    name = "gmlx serve"
+
+    def __init__(self, args, adapters=None, cache=None):
+        super().__init__(args, adapters, cache)
+        self.tmp = self.log_path = self.version_line = None
+        self.command = shutil.which(str(args.gmlx)) or str(args.gmlx)
+        self.loaded = list(self.adapters)  # what the server reads for each adapter
+        if args.top_k > GMLX_TOP_K:
+            sys.exit(f"error: gmlx returns at most {GMLX_TOP_K} top logprobs; lower --top-k")
+
+    def version(self):
+        """gmlx's --version line, as installed; there is no version floor, since a gmlx run
+        from a source tree can report another's (feature probes decide instead)."""
+        with self.lock:
+            if self.version_line is None:
+                try:
+                    p = subprocess.run([self.command, "--version"], capture_output=True, text=True, check=False)
+                except OSError as e:
+                    sys.exit(f"error: cannot run gmlx ({self.command}): {e}; install gmlx or pass --gmlx PATH")
+                lines = p.stdout.strip().splitlines()
+                self.version_line = lines[0] if p.returncode == 0 and lines else "gmlx of unknown version"
+            return self.version_line
+
+    def upgrade(self, why):
+        where = f"the gmlx at {self.args.url}" if self.args.url else f"{self.version()} ({self.command})"
+        sys.exit(f"error: {where} {why}; upgrade gmlx")
+
+    def launch(self, port):
+        a = self.args
+        print(f"gmlx: {self.command} ({self.version()})", flush=True)
+        self.tmp = tempfile.TemporaryDirectory(prefix="hierophant-gmlx-")
+        d = Path(self.tmp.name)
+        self.loaded = [gmlx_loadable(Path(lora), d / str(i)) for i, lora in enumerate(self.adapters)]
+        if self.loaded != [Path(lora).resolve() for lora in self.adapters]:
+            print("gmlx: rank-1 adapters are served from copies whose lora_a is two-dimensional", flush=True)
+        config = {
+            "server": {"family_defaults": False, "cache": {"enabled": True, "disk": False}},
+            "models": {GMLX_MODEL: {
+                "path": str(Path(a.model).resolve()), "pin": True, "ttl_s": 0, "speculative": False,
+                "adapters": [{"path": str(path), "strength": 0} for path in self.loaded],
+            }},
+        }
+        cfg = d / "gmlx.yaml"
+        cfg.write_text(json.dumps(config, indent=2) + "\n")  # json is yaml
+        self.url = f"http://127.0.0.1:{port}"
+        self.log_path = Path(a.server_log) if a.server_log else d / "server.log"
+        self.log = open(self.log_path, "w")  # noqa: SIM115 -- lives as long as the server
+        env = {**os.environ, "TOP_LOGPROBS_K": str(a.top_k)}
+        cmd = [self.command, "serve", "--config", str(cfg), "--port", str(port), "--foreground", "--no-menubar"]
+        self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT, env=env, cwd=d)
+
+    def wait(self):
+        """/health, then one request, so the model load does not count against the
+        timeout of the first real one."""
+        deadline = time.time() + HEALTH_TIMEOUT
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                self.failed_start()
+            try:
+                with urllib.request.urlopen(self.url + "/health", timeout=5) as r:
+                    if r.status == 200:
+                        break
+            except OSError:
+                pass
+            time.sleep(0.5)
+        else:
+            sys.exit(f"error: gmlx serve did not become healthy; see {self.log_path}")
+        try:
+            post(self.url + "/v1/chat/completions", self.body(self.messages("hi"), OFF, False, max_tokens=1),
+                 timeout=HEALTH_TIMEOUT)
+        except urllib.error.HTTPError as e:
+            sys.exit(f"error: gmlx serve could not answer: {e.read().decode(errors='replace')}")
+        except OSError:
+            if self.proc.poll() is not None:
+                self.failed_start()
+            raise
+
+    def failed_start(self):
+        tail = self.log_tail()
+        if re.search(r"unknown keys? [^(]*\badapters\b", tail):
+            self.upgrade("does not take a text model's adapters list (the strict-key error above)\n" + tail)
+        where = self.args.server_log or "rerun with --server-log FILE to keep it"
+        sys.exit(f"error: gmlx serve exited with {self.proc.returncode} ({where}):\n{tail}")
+
+    def log_tail(self):
+        self.log.flush()
+        lines = self.log_path.read_text(errors="replace").splitlines()
+        return "\n".join(lines[-GMLX_LOG_TAIL:])
+
+    def check(self):
+        """/v1/models must list the model's adapters with the sha256 of what it loaded,
+        which an old gmlx does not, and they must be these adapters, in this order."""
+        try:
+            entry = self.entry()
+        except (OSError, ValueError) as e:
+            sys.exit(f"error: no gmlx /v1/models at {self.url}: {e}")
+        if entry is None or "adapters" not in entry:
+            self.upgrade("lists no adapters for its models")
+        if any(x.get("sha256") is None for x in entry["adapters"]):
+            # a model that is not loaded yet has no hashes
+            post(self.url + "/v1/chat/completions", self.body(self.messages("hi"), OFF, False, max_tokens=1),
+                 timeout=HEALTH_TIMEOUT)
+            entry = self.entry()
+        got = [x.get("sha256") for x in entry["adapters"]]
+        # a copy made for gmlx lives for this run only, so its hash is not kept
+        want = [file_sha(self.cache, a) if Path(a).resolve() == Path(b).resolve() else sha256(b)
+                for a, b in zip(self.adapters, self.loaded)]
+        if got != want:
+            sys.exit(f"error: {entry['id']} at {self.url} loads adapters {[x['name'] for x in entry['adapters']]} "
+                     f"that are not --lora {[Path(x).name for x in self.adapters]} in order (by sha256)")
+
+    def entry(self):
+        """this model's /v1/models entry: --url-model's, the one started here, or the default."""
+        data = get(self.url + "/v1/models").get("data") or []
+        want = getattr(self.args, "url_model", "") or ("" if self.args.url else GMLX_MODEL)
+        if want:
+            return next((m for m in data if m.get("id") == want), None)
+        return next((m for m in data if m.get("default")), data[0] if len(data) == 1 else None)
+
+    def close(self):
+        if self.proc:
+            self.proc.send_signal(signal.SIGTERM)
+            try:
+                self.proc.wait(timeout=GMLX_STOP_GRACE)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+            self.log.close()
+            self.proc = None
+        if self.tmp:
+            self.tmp.cleanup()
+            self.tmp = None
+
+    def body(self, messages, loras, think, **extra):
+        """llama-server's request, as gmlx takes it: lora only for adapters that are on
+        (gmlx refuses a lora list on a model without adapters), no cache_prompt (gmlx
+        keeps its own prompt cache), and logprobs naming token ids, without penalties."""
+        b = super().body(messages, loras, think, **extra)
+        b.pop("cache_prompt", None)
+        on = [x for x in b.pop("lora") if x["scale"]]
+        if on:
+            b["lora"] = on
+        if not self.args.url:
+            b["model"] = GMLX_MODEL
+        if b.get("logprobs"):
+            b.update(return_tokens_as_token_ids=True, **NEUTRAL_PENALTIES)
+        return b
+
+    def logprob_tokens(self, c):
+        """gmlx returns an entry for every token, the last included, so none is an error."""
+        content = super().logprob_tokens(c)
+        if not content:
+            self.upgrade("sent no logprobs for a logprob request")
+        return content
+
+    def token_id(self, entry):
+        token = entry.get("token", "")
+        if not token.startswith(TOKEN_ID):
+            self.upgrade(f"names a logprob token {token!r}, not {TOKEN_ID}<id>")
+        return int(token[len(TOKEN_ID):])
+
+    def dist(self, c):
+        """{token id: logprob} of the top-k; an empty top-k is an error, not a dropped
+        prompt, since gmlx sends one for every token."""
+        top = self.logprob_tokens(c)[0].get("top_logprobs")
+        if not top:
+            sys.exit(f"error: gmlx sent no top logprobs; is its TOP_LOGPROBS_K below --top-k {self.args.top_k}?")
+        return {self.token_id(t): t["logprob"] for t in top}
+
+
+def gmlx_loadable(path, d):
+    """path, or a copy of it in d whose rank-1 lora_a tensors are two-dimensional: ggml
+    writes a [n, 1] tensor as one-dimensional, which llama.cpp reads and gmlx's adapter
+    loader refuses ("share no dimension - cannot infer rank")."""
+    path = path.resolve()
+    vectors = {n for n, t in Reader(path).tensors.items() if n.endswith(".lora_a") and len(t["ne"]) == 1}
+    if not vectors:
+        return path
+    d.mkdir(parents=True, exist_ok=True)
+    with_columns(path, d / path.name, vectors)
+    return d / path.name
+
+
 def make_server(args, adapters=None, cache=None):
     """the server of --backend: llama-server, or gmlx serve."""
-    if getattr(args, "backend", BACKENDS[0]) == "gmlx":
-        sys.exit("error: --backend gmlx is not available yet")
-    return Server(args, adapters, cache)
+    kind = GmlxServer if getattr(args, "backend", BACKENDS[0]) == "gmlx" else Server
+    return kind(args, adapters, cache)
 
 
 def free_port():
@@ -762,7 +971,7 @@ def add_server_args(p):
     p.add_argument("--server", default=BIN / "llama-server")
     p.add_argument("--hierophant", default=BIN / "hierophant")
     add_backend_args(p)
-    p.add_argument("--url", help="use a running llama-server whose lora ids 0..n-1 are these adapters")
+    p.add_argument("--url", help="use a running llama-server (or gmlx serve) whose lora ids 0..n-1 are these adapters")
     p.add_argument("--url-model", default="", help="model name to request from --url")
     p.add_argument("--server-log")
     p.add_argument("-ngl", "--ngl", type=int, default=-1)
