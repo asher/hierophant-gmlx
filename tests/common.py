@@ -139,6 +139,8 @@ def fake_openai(add_cleanup, reply):
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    # cleanups run last first: stop serving, then close the listening socket
+    add_cleanup(server.server_close)
     add_cleanup(server.shutdown)
     return f"http://127.0.0.1:{server.server_port}", requests
 
