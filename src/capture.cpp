@@ -187,7 +187,14 @@ struct prompt_runner {
             }
             std::fill(state.seen.begin(), state.seen.end(), false);
             llama_memory_clear(llama_get_memory(ctx), true);
-            if (llama_decode(ctx, llama_batch_get_one(tokens.data(), (int32_t) tokens.size())) != 0) {
+            // llama.cpp computes the last block only for the tokens that are outputs,
+            // so every averaged token is one; with one position this is its default.
+            const size_t        n_out = std::min<size_t>(state.positions, tokens.size());
+            std::vector<int8_t> outputs(tokens.size(), 0);
+            std::fill(outputs.end() - n_out, outputs.end(), 1);
+            llama_batch batch = llama_batch_get_one(tokens.data(), (int32_t) tokens.size());
+            batch.logits      = outputs.data();
+            if (llama_decode(ctx, batch) != 0) {
                 fatal("decode failed on %s prompt %zu", label, i);
             }
             for (int64_t l = 0; l < state.n_layer; l++) {

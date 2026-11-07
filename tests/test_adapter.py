@@ -405,6 +405,13 @@ class CaptureOptions(unittest.TestCase):
         a, b = layer_means(self.last, "harmful_mean")[2], layer_means(self.span, "harmful_mean")[2]
         self.assertGreater(max(abs(x - y) for x, y in zip(a, b)), 1e-3)
 
+    def test_positions_reach_the_last_layer(self):
+        # llama.cpp keeps only the rows it outputs for the last block, so a mean
+        # over the last tokens needs those tokens to be outputs
+        last, span = layer_means(self.last, "harmful_mean"), layer_means(self.span, "harmful_mean")
+        for il, (a, b) in enumerate(zip(last, span)):
+            self.assertGreater(max(abs(x - y) for x, y in zip(a, b)), 1e-3, f"layer {il}")
+
     def test_think_is_recorded(self):
         self.assertFalse(Reader(self.last).kv["hierophant.think"])
 
