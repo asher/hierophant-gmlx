@@ -1,26 +1,40 @@
-"""read gguf metadata and f32/f16 tensors with the standard library only."""
+"""read and write gguf metadata and f32/f16 tensors with the standard library only."""
 
+import mmap
 import struct
 from array import array
 
 MAGIC = b"GGUF"
+VERSION = 3  # what ggml writes
 DEFAULT_ALIGNMENT = 32
 TYPE_F32, TYPE_F16 = 0, 1
+TYPE_SIZES = {TYPE_F32: 4, TYPE_F16: 2}
 SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
-KV_STRING, KV_ARRAY = 8, 9
+KV_U32, KV_F32, KV_BOOL, KV_STRING, KV_ARRAY = 4, 6, 7, 8, 9
 
 
 class Reader:
-    def __init__(self, path):
+    """a gguf's metadata and tensors. with data=False only the header is read, which is
+    what a large model needs: the file is mapped, not read whole, and tensor() is unusable."""
+
+    def __init__(self, path, data=True):
         with open(path, "rb") as f:
-            self.buf = f.read()
+            self.buf = f.read() if data else mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            self._header(path)
+        finally:
+            if not data:
+                self.buf.close()
+                self.buf = None
+
+    def _header(self, path):
         self.pos = 0
         if self.buf[:4] != MAGIC:
             raise ValueError(f"{path} is not a gguf file")
         self.pos = 4
         self.version, n_tensors, n_kv = self._take("<IQQ")
+        self.types = {}  # each key's gguf type, KV_ARRAY for an array
         self.kv = dict(self._kv() for _ in range(n_kv))
-        self.info_start = self.pos
         self.tensors = dict(self._tensor_info() for _ in range(n_tensors))
         align = self.kv.get("general.alignment", DEFAULT_ALIGNMENT)
         self.data_start = (self.pos + align - 1) // align * align
@@ -47,6 +61,7 @@ class Reader:
     def _kv(self):
         key = self._str()
         (t,) = self._take("<I")
+        self.types[key] = t
         return key, self._value(t)
 
     def _tensor_info(self):
@@ -55,6 +70,15 @@ class Reader:
         ne = list(self._take(f"<{n_dims}Q"))
         t, offset = self._take("<IQ")
         return name, {"ne": ne, "type": t, "offset": offset}
+
+    def raw(self, name):
+        """a tensor's data as it is stored, for an f32 or f16 tensor."""
+        info = self.tensors[name]
+        n = TYPE_SIZES[info["type"]]
+        for d in info["ne"]:
+            n *= d
+        start = self.data_start + info["offset"]
+        return self.buf[start:start + n]
 
     def tensor(self, name):
         """flat list of floats, ne[0] varying fastest."""
@@ -71,3 +95,52 @@ class Reader:
             return list(struct.unpack_from(f"<{n}e", self.buf, start))
         raise ValueError(f"tensor {name} has unsupported type {info['type']}")
 
+
+def n_dims(ne):
+    """the dimensions ggml writes for a shape: up to the last one above 1, at least one."""
+    n = len(ne)
+    while n > 1 and ne[n - 1] == 1:
+        n -= 1
+    return n
+
+
+def _str(s):
+    raw = s.encode()
+    return struct.pack("<Q", len(raw)) + raw
+
+
+def _kv_bytes(key, kind, value):
+    if kind == KV_STRING:
+        return _str(key) + struct.pack("<I", kind) + _str(value)
+    return _str(key) + struct.pack("<I", kind) + struct.pack("<" + SCALARS[kind], value)
+
+
+def f32_bytes(values):
+    return array("f", values).tobytes()
+
+
+def write(path, kv, tensors):
+    """a gguf laid out as ggml's gguf_write_to_file lays it out. kv is (key, type, value)
+    in order, with a KV_* scalar or string type; tensors are (name, ne, type, data) in
+    order, ne[0] varying fastest and data the raw little-endian values, each tensor's
+    data padded to the alignment."""
+    align = next((v for k, _, v in kv if k == "general.alignment"), DEFAULT_ALIGNMENT)
+    head = bytearray(MAGIC + struct.pack("<IQQ", VERSION, len(tensors), len(kv)))
+    for key, kind, value in kv:
+        head += _kv_bytes(key, kind, value)
+    offset = 0
+    for name, ne, kind, data in tensors:
+        n = 1
+        for d in ne:
+            n *= d
+        if len(data) != n * TYPE_SIZES[kind]:
+            raise ValueError(f"tensor {name} holds {len(data)} bytes, not the {n * TYPE_SIZES[kind]} of {ne}")
+        dims = ne[:n_dims(ne)]
+        head += _str(name) + struct.pack(f"<I{len(dims)}QIQ", len(dims), *dims, kind, offset)
+        offset += len(data) + -len(data) % align
+    head += bytes(-len(head) % align)
+    with open(path, "wb") as f:
+        f.write(head)
+        for *_, data in tensors:
+            f.write(data)
+            f.write(bytes(-len(data) % align))
