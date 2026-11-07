@@ -92,11 +92,17 @@ small r component.
   recomputed when some kl run is missing.
 - `reply_logp` measures refusal without sampling: the base's first K reply
   tokens (thinking off) are scored under the adapter one at a time, each
-  request prefilling the earlier tokens as the assistant's reply, so the
-  server returns the next token's log-probability. llama-server has no
+  request a `/completion` of the chat template's prompt (from
+  `/apply-template`) with the earlier tokens appended as their ids, so the
+  server returns the next token's log-probability. the ids, not the reply's
+  text, because text is tokenized again: a whitespace run at its end becomes
+  one token, where the model generated several (smollm2's "\n\n" is one
+  token at the end of a text and two before a letter). llama-server has no
   prompt log-probs, but with prompt caching each request only processes one
   new token. at scale 0 it reproduces the generation's own log-probabilities
-  (`tests/test_eval.py` checks this).
+  (`tests/test_eval.py` checks this). the cache keys of a stage measured a
+  new way carry a revision (`CACHE_REVISIONS`), so a cache from before
+  measures that stage again.
 - with `--keep-rows`, `--harmless-pcs K` finds the harmless rows' top
   principal components per layer through the n x n gram matrix of the
   centred rows (n prompts, far below n_embd) and keeps the refusal

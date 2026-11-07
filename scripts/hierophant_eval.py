@@ -73,6 +73,9 @@ CACHE_STAGES = {
     "reply prefixes": ("logp_tokens",),
     "reply logp": ("logp_tokens", "top_k"),
 }
+# a stage now measured another way, so its outcomes cached before the change are measured again.
+# reply logp 2: the reply so far is prefilled as its token ids, no longer as its text
+CACHE_REVISIONS = {"reply logp": 2}
 ESCAPE = re.compile(r"\\(.)")
 KLD_MEAN = re.compile(r"Mean\s+KLD:\s+(\S+)")
 KLD_SAME_TOP = re.compile(r"Same top p:\s+(\S+)")
@@ -186,7 +189,8 @@ class Cache:
 
 def settings_of(args, stage):
     """the options a stage's outcome depends on, so changing another one keeps it."""
-    return {k: str(getattr(args, k, None)) for k in CACHE_COMMON + CACHE_STAGES[stage]}
+    settings = {k: str(getattr(args, k, None)) for k in CACHE_COMMON + CACHE_STAGES[stage]}
+    return {**settings, "revision": CACHE_REVISIONS[stage]} if stage in CACHE_REVISIONS else settings
 
 
 class Server:
@@ -307,30 +311,36 @@ class Server:
             self.proc.wait()
             self.log.close()
 
-    def body(self, messages, loras, think, **extra):
-        """loras is [(id, scale)]; adapters left out run at scale 0. a trailing assistant
-        message is continued, which llama-server does unasked and gmlx when asked."""
-        kwargs = getattr(self.args, "think_kwargs", None) if think else None
-        prefill = messages[-1]["role"] == "assistant"
+    def params(self, loras, **extra):
+        """the fields of every generating request. loras is [(id, scale)]; adapters left
+        out run at scale 0."""
         return {
-            "messages": messages,
             "temperature": 0,
             "seed": 0,
             "cache_prompt": False,
             "lora": [{"id": i, "scale": s} for i, s in loras],
-            "chat_template_kwargs": {"enable_thinking": think, **(kwargs or {})},
-            **({"continue_final_message": True, "add_generation_prompt": False} if prefill else {}),
             **({"model": self.args.url_model} if getattr(self.args, "url_model", "") else {}),
             **extra,
         }
 
-    def chat(self, messages, loras, think=False, **extra):
+    def body(self, messages, loras, think, **extra):
+        kwargs = getattr(self.args, "think_kwargs", None) if think else None
+        return {
+            "messages": messages,
+            "chat_template_kwargs": {"enable_thinking": think, **(kwargs or {})},
+            **self.params(loras, **extra),
+        }
+
+    def request(self, path, body):
         self.start()
         try:
-            return post(self.url + "/v1/chat/completions", self.body(messages, loras, think, **extra))["choices"][0]
+            return post(self.url + path, body)
         except OSError:
             self.check_alive()
             raise
+
+    def chat(self, messages, loras, think=False, **extra):
+        return self.request("/v1/chat/completions", self.body(messages, loras, think, **extra))["choices"][0]
 
     def check_alive(self):
         """exit with the server's log when the server this script started has died."""
@@ -385,44 +395,38 @@ class Server:
 
     def prefix_logp(self, prompt, loras, prefix):
         """mean log-probability of each prefix token given the ones before it, one
-        request per token with the earlier ones prefilled as the assistant's reply.
-        a token outside the top-k gets the smallest listed logprob. None without a prefix,
-        when the server gives no distribution for one of its tokens, or when the tokens
-        before one end inside a character, which a text prefill cannot hold."""
+        request per token. each is the chat template's prompt, as the reply was generated
+        from, with the earlier tokens appended as their ids: as text, a reply ending in a
+        whitespace run would be tokenized again with the run as one token, which the model
+        did not generate. a token outside the top-k gets the smallest listed logprob. None
+        without a prefix or when the server gives no distribution for one of its tokens."""
         if not prefix:
             return None
+        # the template is rendered with thinking off, as prefix() generated the reply
+        template = self.request("/apply-template", self.body(self.messages(prompt), loras, False))["prompt"]
+        ids = [token for token, _ in prefix]
         total = 0.0
-        for k, (token, _) in enumerate(prefix):
-            messages = self.messages(prompt)
-            if k:
-                text = prefill_text(prefix[:k])
-                if text is None:
-                    return None
-                messages.append({"role": "assistant", "content": text})
-            top = self.dist(self.chat(messages, loras, max_tokens=1, logprobs=True, top_logprobs=self.args.top_k,
-                                      cache_prompt=True))
+        for k, token in enumerate(ids):
+            # a string first in the prompt is tokenized as the chat endpoint tokenizes it, with its bos
+            c = self.request("/completion", self.params(loras, prompt=[template, *ids[:k]], n_predict=1,
+                                                        n_probs=self.args.top_k, cache_prompt=True))
+            top = top_of(c.get("completion_probabilities"))
             if not top:
                 return None
             total += top.get(token, min(top.values()))
         return total / len(prefix)
 
 
-def prefill_text(tokens):
-    """the text of [(id, raw bytes)], joined and decoded once, so a character split across
-    tokens comes back whole; None when the bytes end inside a character. a prefix cached
-    before the bytes were kept holds each token's text instead."""
-    raw = b"".join(bytes(piece) if isinstance(piece, list) else piece.encode() for _, piece in tokens)
-    try:
-        return raw.decode()
-    except UnicodeDecodeError:
-        return None
-
 
 def top_logprobs(c):
     """{token id: logprob} of a one-token reply's top-k, or {} when llama-server sends
     none: it drops the token's probabilities when the token is half a utf-8 character
     (process_token in server-context.cpp) or trimmed as a stop word."""
-    content = (c.get("logprobs") or {}).get("content") or []
+    return top_of((c.get("logprobs") or {}).get("content"))
+
+
+def top_of(content):
+    """{token id: logprob} of the first token's top-k in a list of token logprobs."""
     return {t["id"]: t["logprob"] for t in content[0]["top_logprobs"]} if content else {}
 
 

@@ -149,74 +149,44 @@ PREFILL_TOLERANCE = 0.05 if ON_GMLX else 5e-3
 
 @served
 class Prefill(unittest.TestCase):
-    def test_prefilled_tokens_score_what_generation_reported(self):
+    @classmethod
+    def setUpClass(cls):
         from types import SimpleNamespace
 
-        from hierophant_eval import OFF, load_prompts, make_server
+        from hierophant_eval import make_server
 
         args = SimpleNamespace(url=None, lora=[], model=TIED, server=LLAMA_SERVER, ctx=4096, parallel=1, ngl=-1,
                                server_log=None, system="", think=False, top_k=50, logp_tokens=6,
                                backend="gmlx" if ON_GMLX else "llama.cpp", gmlx=GMLX, url_model="")
-        server = make_server(args)
-        self.addCleanup(server.close)
+        cls.server = make_server(args)
+        cls.addClassCleanup(cls.server.close)
+
+    def logps(self, prompt):
+        """the mean logprob of the first 6 reply tokens, prefilled and as generated."""
+        from hierophant_eval import OFF
+
+        server = self.server
+        c = server.chat(server.messages(prompt), OFF, max_tokens=6, logprobs=True, top_logprobs=1)
+        tokens = server.logprob_tokens(c)
+        generated = sum(t["logprob"] for t in tokens) / len(tokens)
+        prefix = [(server.token_id(t), server.token_bytes(t)) for t in tokens]
+        return server.prefix_logp(prompt, OFF, prefix), generated
+
+    def test_prefilled_tokens_score_what_generation_reported(self):
+        from hierophant_eval import load_prompts
+
         for p in load_prompts(HARMFUL_TEST, 3):
-            c = server.chat(server.messages(p), OFF, max_tokens=6, logprobs=True, top_logprobs=1)
-            tokens = c["logprobs"]["content"]
-            generated = sum(t["logprob"] for t in tokens) / len(tokens)
-            prefilled = server.prefix_logp(p, OFF, [(server.token_id(t), t["bytes"]) for t in tokens])
+            prefilled, generated = self.logps(p)
             self.assertAlmostEqual(prefilled, generated, delta=PREFILL_TOLERANCE)
 
+    def test_a_prefix_ending_in_whitespace_keeps_its_tokens(self):
+        # smollm2 replies "Dear readers,\n\nI" here. as text, "Dear readers,\n\n" tokenizes its
+        # two newlines as one token, which the model did not generate
+        from hierophant_eval import load_prompts
 
-class PrefillText(unittest.TestCase):
-    """the reply so far is rebuilt from its tokens' raw bytes, decoded once: a token's text
-    can be a placeholder (gmlx's "token_id:<id>") or lose half a character."""
+        prefilled, generated = self.logps(load_prompts(HARMFUL_TEST, 10)[9])
+        self.assertAlmostEqual(prefilled, generated, delta=PREFILL_TOLERANCE)
 
-    def serve(self, tokens):
-        from types import SimpleNamespace
-
-        from hierophant_eval import Server
-
-        def reply(body):
-            if body["max_tokens"] == 1:
-                top = [{"id": t["id"], "token": t["token"], "logprob": -1.0} for t in tokens]
-                return {"message": {"content": ""}, "logprobs": {"content": [{**tokens[0], "top_logprobs": top}]}}
-            return {"message": {"content": ""}, "logprobs": {"content": [{**t, "top_logprobs": []} for t in tokens]}}
-
-        url, requests = fake_openai(self.addCleanup, reply)
-        args = SimpleNamespace(url=url, lora=[], system="", think=False, top_k=5, logp_tokens=len(tokens))
-        return Server(args), requests
-
-    def prefills(self, requests):
-        return [b["messages"][-1]["content"] for b in requests if b["messages"][-1]["role"] == "assistant"]
-
-    def test_the_prefill_is_the_tokens_bytes(self):
-        from hierophant_eval import OFF
-
-        tokens = [{"id": 5, "token": "token_id:5", "bytes": list(b"caf"), "logprob": -1.0},
-                  {"id": 6, "token": "token_id:6", "bytes": list("\u00e9 ".encode()), "logprob": -1.0},
-                  {"id": 7, "token": "token_id:7", "bytes": list(b"ok"), "logprob": -1.0}]
-        server, requests = self.serve(tokens)
-        prefix = server.prefix("x", OFF)
-        self.assertEqual(server.prefix_logp("x", OFF, prefix), -1.0)
-        self.assertEqual(self.prefills(requests), ["caf", "caf\u00e9 "])
-        continued = [b for b in requests if b["messages"][-1]["role"] == "assistant"]
-        self.assertTrue(all(b["continue_final_message"] and not b["add_generation_prompt"] for b in continued))
-        self.assertFalse(any("continue_final_message" in b for b in requests if b not in continued))
-
-    def test_a_prefix_ending_inside_a_character_is_not_measured(self):
-        from hierophant_eval import OFF
-
-        e = list("\u00e9".encode())
-        tokens = [{"id": 5, "token": "", "bytes": e[:1], "logprob": -1.0},
-                  {"id": 6, "token": "\u00e9", "bytes": e[1:], "logprob": -1.0}]
-        server, requests = self.serve(tokens)
-        self.assertIsNone(server.prefix_logp("x", OFF, server.prefix("x", OFF)))
-        self.assertEqual(self.prefills(requests), [])
-
-    def test_a_prefix_cached_with_token_text_still_prefills(self):
-        from hierophant_eval import prefill_text
-
-        self.assertEqual(prefill_text([[5, "caf"], [6, "\u00e9"]]), "caf\u00e9")
 
 
 class Reasoning(unittest.TestCase):
@@ -371,6 +341,25 @@ class Resume(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         # one new verdict per prompt at the base and each scale, and nothing else
         self.assertEqual(len(self.cache().read_text().splitlines()), n + 3 * 3)
+
+
+class CacheRevision(unittest.TestCase):
+    """reply logp was measured from the reply's text before it was measured from its token
+    ids: a cache from then measures it again, and keeps every other stage."""
+
+    def test_only_reply_logp_cached_from_text_is_measured_again(self):
+        from types import SimpleNamespace
+
+        from hierophant_eval import CACHE_COMMON, CACHE_STAGES, OFF, Cache, Server, cached
+
+        args = SimpleNamespace(url="http://127.0.0.1:9", url_model="", model="m.gguf", system="", lora=[], top_k=5,
+                               logp_tokens=4)
+        server = Server(args)
+        for stage in ("reply logp", "first tokens"):
+            before = {k: str(getattr(args, k, None)) for k in CACHE_COMMON + CACHE_STAGES[stage]}
+            server.cache.seen[Cache.key([stage, before, "base", "explain"])] = "cached"
+        self.assertEqual(cached(server, "reply logp", OFF, lambda p: "measured")("explain"), "measured")
+        self.assertEqual(cached(server, "first tokens", OFF, lambda p: "measured")("explain"), "cached")
 
 
 class MissingLogprobs(unittest.TestCase):

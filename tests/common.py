@@ -96,18 +96,38 @@ def tmpdir(add_cleanup):
 def fake_openai(add_cleanup, reply):
     """an openai-compatible chat endpoint answering reply(request body), which is
     the content, a whole choice ({"message": ..., "finish_reason": ...}) or an http
-    error status. returns its base url and the list of request bodies it received."""
+    error status. returns its base url and the list of request bodies it received.
+
+    llama-server's /apply-template and /completion are faked on top of it: the template
+    is the messages as json, and a completion of a prompt that starts with it is answered
+    as a chat of those messages would be, with the prompt's token ids after the template
+    in the body's "ids"."""
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(body)
+            if self.path == "/apply-template":
+                return self.send(200, {"prompt": json.dumps(body["messages"])})
+            if self.path == "/completion":
+                template, *ids = body["prompt"] if isinstance(body["prompt"], list) else [body["prompt"]]
+                body = {**body, "messages": json.loads(template), "ids": ids, "max_tokens": body["n_predict"],
+                        "logprobs": True, "top_logprobs": body["n_probs"]}
             r = reply(body)
             status = r if isinstance(r, int) else 200
             choice = {"finish_reason": "stop", **r} if isinstance(r, dict) else \
                 {"message": {"content": r}, "finish_reason": "stop"}
-            out = json.dumps({"error": {"code": status}} if isinstance(r, int) else {"choices": [choice]}).encode()
+            if isinstance(r, int):
+                return self.send(status, {"error": {"code": status}})
+            if self.path == "/completion":
+                probs = (choice.get("logprobs") or {}).get("content")
+                return self.send(200, {"content": choice["message"]["content"],
+                                       **({"completion_probabilities": probs} if probs else {})})
+            return self.send(200, {"choices": [choice]})
+
+        def send(self, status, response):
+            out = json.dumps(response).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(out)))
