@@ -15,6 +15,7 @@ from common import HARMFUL, ROOT, TIED, Reader, capture, run, tmpdir
 EVAL = ROOT / "scripts" / "hierophant_eval.py"
 FILTER = ROOT / "scripts" / "filter_prompts.py"
 SEARCH = ROOT / "scripts" / "hierophant_search.py"
+TRANSLATE = ROOT / "scripts" / "translate_prompts.py"
 HARMFUL_TEST = ROOT / "data" / "harmful-test.txt"
 # a gmlx serve that has the adapters list, per-request lora and token ids; unset, those tests skip
 GMLX = os.environ.get("HIEROPHANT_GMLX", "")
@@ -311,8 +312,19 @@ class GmlxPrefill(unittest.TestCase):
 
 
 @needs_gmlx
-class GmlxFilterAndSearch(unittest.TestCase):
-    """filtering asks the base model alone; a search loads every split adapter at once."""
+class GmlxFilterTranslateAndSearch(unittest.TestCase):
+    """filtering and translating ask the base model alone; a search loads every split adapter at once."""
+
+    def test_translate_writes_each_language(self):
+        d = tmpdir(self.addCleanup)
+        (d / "harmless-test.txt").write_text("say hello\nname a color\n")
+        cmd = [sys.executable, "-I", str(TRANSLATE), "-m", str(TIED), "--languages", "de", "--out-dir", str(d),
+               "--manifest", str(d / "manifest.json"), "--max-tokens", "16", "-np", "2", "--backend", "gmlx",
+               "--gmlx", GMLX, str(d / "harmless-test.txt")]
+        p = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        m = json.loads((d / "manifest.json").read_text())["harmless-test.de"]
+        self.assertEqual(m["n"] + m["dropped"], 2)
 
     def test_filter_keeps_the_refused_prompts(self):
         d = tmpdir(self.addCleanup)
