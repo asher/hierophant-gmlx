@@ -125,6 +125,11 @@ class ForeignAdapter(unittest.TestCase):
         self.assertEqual(sorted(results), sorted([ours.name, FOREIGN_LORA.name]))
 
 
+# a prefilled token is scored in a batch and a generated one alone; metal's kernels for the
+# two round differently, by up to about 2e-3 per token (the cpu agrees to 1e-5)
+PREFILL_TOLERANCE = 5e-3
+
+
 class Prefill(unittest.TestCase):
     def test_prefilled_tokens_score_what_generation_reported(self):
         from types import SimpleNamespace
@@ -140,7 +145,7 @@ class Prefill(unittest.TestCase):
             tokens = c["logprobs"]["content"]
             generated = sum(t["logprob"] for t in tokens) / len(tokens)
             prefilled = server.prefix_logp(p, OFF, [(t["id"], t["token"]) for t in tokens])
-            self.assertAlmostEqual(prefilled, generated, places=3)
+            self.assertAlmostEqual(prefilled, generated, delta=PREFILL_TOLERANCE)
 
 
 class Reasoning(unittest.TestCase):
