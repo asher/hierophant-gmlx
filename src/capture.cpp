@@ -19,14 +19,51 @@ static const char * LAYER_OUTPUT_PREFIXES[] = { "l_out-", "l_last-" };
 static const int    DEFAULT_N_CTX           = 4096;
 static const int    PROGRESS_EVERY          = 32;
 
+// the latest rows of a layer's output, at most positions of them. llama.cpp
+// decodes a long prompt in ubatches, so the final tokens can span two or more.
+struct layer_tail {
+    std::vector<float> rows; // [positions][n_streams][n_embd]
+    int64_t            n         = 0;
+    int64_t            n_streams = 1;
+};
+
 struct capture_state {
-    int64_t            n_embd    = 0;
-    int64_t            n_layer   = 0;
-    int64_t            positions = 1; // how many final tokens are averaged
-    std::vector<float> last;          // [n_layer][n_embd], the final tokens of the latest ubatch
-    std::vector<bool>  seen;
-    std::vector<float> slab;
-    bool               warned = false;
+    int64_t                 n_embd    = 0;
+    int64_t                 n_layer   = 0;
+    int64_t                 positions = 1; // how many final tokens are averaged
+    std::vector<float>      last;          // [n_layer][n_embd], the mean of the final tokens
+    std::vector<layer_tail> tails;         // [n_layer]
+    std::vector<bool>       seen;
+    bool                    warned = false;
+
+    void begin() {
+        std::fill(seen.begin(), seen.end(), false);
+        for (auto & t : tails) {
+            t.n = 0;
+        }
+    }
+
+    // the mean of each layer's tail, and for a wide residual also over its
+    // streams, which is what llama.cpp itself reports as the layer input.
+    void finish() {
+        std::vector<double> acc(n_embd);
+        for (int64_t il = 0; il < n_layer; il++) {
+            const layer_tail & t = tails[il];
+            std::fill(acc.begin(), acc.end(), 0.0);
+            for (int64_t p = 0; p < t.n; p++) {
+                const float * row = &t.rows[p * t.n_streams * n_embd];
+                for (int64_t k = 0; k < t.n_streams; k++) {
+                    for (int64_t i = 0; i < n_embd; i++) {
+                        acc[i] += row[k * n_embd + i];
+                    }
+                }
+            }
+            float * out = &last[il * n_embd];
+            for (int64_t i = 0; i < n_embd; i++) {
+                out[i] = (float) (acc[i] / (t.n_streams * t.n));
+            }
+        }
+    }
 };
 
 // layer index of an exact block output name; views such as "l_last-46 (reshaped)" are not outputs.
@@ -42,9 +79,9 @@ static int64_t layer_of(const char * name) {
     return -1;
 }
 
-// keep the mean of the final tokens' rows (the last one by default; the
-// template's closing tokens with --positions); for a wide residual, also the
-// mean over its streams, which is what llama.cpp itself reports as the layer input.
+// keep the final tokens' rows (the last one by default; the template's closing
+// tokens with --positions). a ubatch with fewer rows than that keeps as many
+// of the previous ubatch's last rows as are needed.
 static bool on_eval(ggml_tensor * t, bool ask, void * user_data) {
     auto *        s  = (capture_state *) user_data;
     const int64_t il = layer_of(t->name);
@@ -69,22 +106,18 @@ static bool on_eval(ggml_tensor * t, bool ask, void * user_data) {
         }
         return true;
     }
-    const int64_t       n_pos = std::min(s->positions, n_tokens);
-    std::vector<double> acc(s->n_embd, 0.0);
-    s->slab.resize(n_streams * s->n_embd);
-    for (int64_t p = n_tokens - n_pos; p < n_tokens; p++) {
-        ggml_backend_tensor_get(t, s->slab.data(), p * tok_nb, s->slab.size() * sizeof(float));
-        for (int64_t k = 0; k < n_streams; k++) {
-            for (int64_t i = 0; i < s->n_embd; i++) {
-                acc[i] += s->slab[k * s->n_embd + i];
-            }
-        }
+    layer_tail &  tail  = s->tails[il];
+    const int64_t row   = n_streams * s->n_embd;
+    const int64_t n_new = std::min(s->positions, n_tokens);
+    const int64_t n_old = std::min(tail.n, s->positions - n_new);
+    tail.rows.resize(s->positions * row);
+    std::copy(tail.rows.begin() + (tail.n - n_old) * row, tail.rows.begin() + tail.n * row, tail.rows.begin());
+    for (int64_t p = 0; p < n_new; p++) {
+        ggml_backend_tensor_get(t, &tail.rows[(n_old + p) * row], (n_tokens - n_new + p) * tok_nb, row * sizeof(float));
     }
-    float * out = &s->last[il * s->n_embd];
-    for (int64_t i = 0; i < s->n_embd; i++) {
-        out[i] = (float) (acc[i] / (n_streams * n_pos));
-    }
-    s->seen[il] = true;
+    tail.n         = n_old + n_new;
+    tail.n_streams = n_streams;
+    s->seen[il]    = true;
     return true;
 }
 
@@ -185,7 +218,7 @@ struct prompt_runner {
             if ((int64_t) tokens.size() > (int64_t) llama_n_ctx(ctx)) {
                 fatal("%s prompt %zu has %zu tokens, more than the context size", label, i, tokens.size());
             }
-            std::fill(state.seen.begin(), state.seen.end(), false);
+            state.begin();
             llama_memory_clear(llama_get_memory(ctx), true);
             // llama.cpp computes the last block only for the tokens that are outputs,
             // so every averaged token is one; with one position this is its default.
@@ -203,6 +236,7 @@ struct prompt_runner {
                           (long long) l);
                 }
             }
+            state.finish();
             for (size_t j = 0; j < sum.size(); j++) {
                 sum[j] += state.last[j];
             }
@@ -232,10 +266,13 @@ static llama_context * open_context(const args & a, llama_model * model, capture
         fatal("--positions must be at least 1");
     }
     state.last.assign(state.n_layer * state.n_embd, 0.0f);
+    state.tails.assign(state.n_layer, {});
     state.seen.assign(state.n_layer, false);
 
     auto cparams              = llama_context_default_params();
     cparams.n_ctx             = a.i32("-c", DEFAULT_N_CTX);
+    // one decode per prompt; n_ubatch keeps its default, since a ubatch of n_ctx
+    // tokens would grow the compute buffer with it. on_eval spans ubatches instead.
     cparams.n_batch           = cparams.n_ctx;
     cparams.n_threads         = a.i32("-t", default_threads());
     cparams.n_threads_batch   = cparams.n_threads;

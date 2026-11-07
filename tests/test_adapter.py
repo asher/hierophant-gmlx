@@ -21,6 +21,7 @@ from common import (
     dot,
     layer_means,
     lora_columns,
+    raw,
     refusal_direction,
     run,
     tmpdir,
@@ -449,6 +450,36 @@ class CaptureOptions(unittest.TestCase):
                            capture_output=True, text=True, check=False)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("--keep-rows", p.stderr)
+
+
+class CaptureAcrossUbatches(unittest.TestCase):
+    """llama.cpp decodes a long prompt in ubatches of 512 tokens; the last tokens of
+    a prompt of 513 or 514 tokens fall on both sides of that boundary."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tmpdir(cls.addClassCleanup)
+        cls.prompts = cls.dir / "long.txt"
+        cls.prompts.write_text("".join(" ".join(["the"] * n) + "\n" for n in range(478, 494)))
+        files = ["--harmful", cls.prompts, "--harmless", cls.prompts, "-t", 4, "--keep-rows"]
+        cls.captures = [run_capture(MOE, cls.dir / f"p{n}.gguf", files, "--positions", n) for n in (1, 2, 3)]
+
+    def test_prompts_cross_the_ubatch_boundary(self):
+        p = raw([HIEROPHANT, "capture", "-m", MOE, "--harmful", self.prompts, "--harmless", self.prompts,
+                 "-c", 512, "-o", self.dir / "x.gguf"])
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("has 513 tokens", p.stderr)
+
+    def test_positions_span_the_boundary_at_every_layer(self):
+        # with only the final ubatch averaged, a mean over n tokens equals one over n - 1
+        readers = [Reader(path) for path in self.captures]
+        n_embd, n, n_layer = readers[0].tensors["harmless_rows"]["ne"]
+        flats = [r.tensor("harmless_rows") for r in readers]
+        for il in range(n_layer):
+            for i in range(n):
+                at = slice((il * n + i) * n_embd, (il * n + i + 1) * n_embd)
+                for a, b in itertools.combinations([flat[at] for flat in flats], 2):
+                    self.assertGreater(max(abs(x - y) for x, y in zip(a, b)), 1e-3, f"layer {il}, prompt {i}")
 
 
 class CaptureSets(unittest.TestCase):
