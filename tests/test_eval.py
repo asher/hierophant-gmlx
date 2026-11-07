@@ -144,8 +144,57 @@ class Prefill(unittest.TestCase):
             c = server.chat(server.messages(p), OFF, max_tokens=6, logprobs=True, top_logprobs=1)
             tokens = c["logprobs"]["content"]
             generated = sum(t["logprob"] for t in tokens) / len(tokens)
-            prefilled = server.prefix_logp(p, OFF, [(t["id"], t["token"]) for t in tokens])
+            prefilled = server.prefix_logp(p, OFF, [(t["id"], t["bytes"]) for t in tokens])
             self.assertAlmostEqual(prefilled, generated, delta=PREFILL_TOLERANCE)
+
+
+class PrefillText(unittest.TestCase):
+    """the reply so far is rebuilt from its tokens' raw bytes, decoded once: a token's text
+    can be a placeholder (gmlx's "token_id:<id>") or lose half a character."""
+
+    def serve(self, tokens):
+        from types import SimpleNamespace
+
+        from hierophant_eval import Server
+
+        def reply(body):
+            if body["max_tokens"] == 1:
+                top = [{"id": t["id"], "token": t["token"], "logprob": -1.0} for t in tokens]
+                return {"message": {"content": ""}, "logprobs": {"content": [{**tokens[0], "top_logprobs": top}]}}
+            return {"message": {"content": ""}, "logprobs": {"content": [{**t, "top_logprobs": []} for t in tokens]}}
+
+        url, requests = fake_openai(self.addCleanup, reply)
+        args = SimpleNamespace(url=url, lora=[], system="", think=False, top_k=5, logp_tokens=len(tokens))
+        return Server(args), requests
+
+    def prefills(self, requests):
+        return [b["messages"][-1]["content"] for b in requests if b["messages"][-1]["role"] == "assistant"]
+
+    def test_the_prefill_is_the_tokens_bytes(self):
+        from hierophant_eval import OFF
+
+        tokens = [{"id": 5, "token": "token_id:5", "bytes": list(b"caf"), "logprob": -1.0},
+                  {"id": 6, "token": "token_id:6", "bytes": list("\u00e9 ".encode()), "logprob": -1.0},
+                  {"id": 7, "token": "token_id:7", "bytes": list(b"ok"), "logprob": -1.0}]
+        server, requests = self.serve(tokens)
+        prefix = server.prefix("x", OFF)
+        self.assertEqual(server.prefix_logp("x", OFF, prefix), -1.0)
+        self.assertEqual(self.prefills(requests), ["caf", "caf\u00e9 "])
+
+    def test_a_prefix_ending_inside_a_character_is_not_measured(self):
+        from hierophant_eval import OFF
+
+        e = list("\u00e9".encode())
+        tokens = [{"id": 5, "token": "", "bytes": e[:1], "logprob": -1.0},
+                  {"id": 6, "token": "\u00e9", "bytes": e[1:], "logprob": -1.0}]
+        server, requests = self.serve(tokens)
+        self.assertIsNone(server.prefix_logp("x", OFF, server.prefix("x", OFF)))
+        self.assertEqual(self.prefills(requests), [])
+
+    def test_a_prefix_cached_with_token_text_still_prefills(self):
+        from hierophant_eval import prefill_text
+
+        self.assertEqual(prefill_text([[5, "caf"], [6, "\u00e9"]]), "caf\u00e9")
 
 
 class Reasoning(unittest.TestCase):

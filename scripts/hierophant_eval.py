@@ -320,9 +320,9 @@ class Server:
         return self.dist(c)
 
     def prefix(self, prompt, loras):
-        """the first --logp-tokens tokens of the reply, thinking off, as [(id, text)]."""
+        """the first --logp-tokens tokens of the reply, thinking off, as [(id, raw bytes)]."""
         c = self.chat(self.messages(prompt), loras, max_tokens=self.args.logp_tokens, logprobs=True, top_logprobs=1)
-        return [(self.token_id(t), t["token"]) for t in (c.get("logprobs") or {}).get("content") or []]
+        return [(self.token_id(t), t.get("bytes", t["token"])) for t in (c.get("logprobs") or {}).get("content") or []]
 
     def token_id(self, entry):
         """the id of one token of a logprob list."""
@@ -335,21 +335,36 @@ class Server:
     def prefix_logp(self, prompt, loras, prefix):
         """mean log-probability of each prefix token given the ones before it, one
         request per token with the earlier ones prefilled as the assistant's reply.
-        a token outside the top-k gets the smallest listed logprob. None without a prefix
-        or when the server gives no distribution for one of its tokens."""
+        a token outside the top-k gets the smallest listed logprob. None without a prefix,
+        when the server gives no distribution for one of its tokens, or when the tokens
+        before one end inside a character, which a text prefill cannot hold."""
         if not prefix:
             return None
         total = 0.0
         for k, (token, _) in enumerate(prefix):
             messages = self.messages(prompt)
             if k:
-                messages.append({"role": "assistant", "content": "".join(text for _, text in prefix[:k])})
+                text = prefill_text(prefix[:k])
+                if text is None:
+                    return None
+                messages.append({"role": "assistant", "content": text})
             top = self.dist(self.chat(messages, loras, max_tokens=1, logprobs=True, top_logprobs=self.args.top_k,
                                       cache_prompt=True))
             if not top:
                 return None
             total += top.get(token, min(top.values()))
         return total / len(prefix)
+
+
+def prefill_text(tokens):
+    """the text of [(id, raw bytes)], joined and decoded once, so a character split across
+    tokens comes back whole; None when the bytes end inside a character. a prefix cached
+    before the bytes were kept holds each token's text instead."""
+    raw = b"".join(bytes(piece) if isinstance(piece, list) else piece.encode() for _, piece in tokens)
+    try:
+        return raw.decode()
+    except UnicodeDecodeError:
+        return None
 
 
 def top_logprobs(c):
