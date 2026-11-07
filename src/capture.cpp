@@ -13,8 +13,9 @@
 #include <cstring>
 #include <fstream>
 
-// names llama.cpp gives each block's output. hyper-connection archs (qwen4exp,
-// deepseek4) use l_last for the [n_embd, n_streams, n_tokens] wide residual.
+// names llama.cpp gives each block's output. in a hyper-connection arch every
+// block output is the wide [n_embd, n_streams, n_tokens] residual, which qwen4exp
+// and deepseek4 name l_last.
 static const char * LAYER_OUTPUT_PREFIXES[] = { "l_out-", "l_last-" };
 static const int    DEFAULT_N_CTX           = 4096;
 static const int    PROGRESS_EVERY          = 32;
@@ -23,13 +24,13 @@ static const int    PROGRESS_EVERY          = 32;
 // decodes a long prompt in ubatches, so the final tokens can span two or more.
 struct layer_tail {
     std::vector<float> rows; // [positions][n_streams][n_embd]
-    int64_t            n         = 0;
-    int64_t            n_streams = 1;
+    int64_t            n = 0;
 };
 
 struct capture_state {
     int64_t                 n_embd    = 0;
     int64_t                 n_layer   = 0;
+    int64_t                 n_streams = 1; // hyper-connection streams per token
     int64_t                 positions = 1; // how many final tokens are averaged
     std::vector<float>      last;          // [n_layer][n_embd], the mean of the final tokens
     std::vector<layer_tail> tails;         // [n_layer]
@@ -51,8 +52,8 @@ struct capture_state {
             const layer_tail & t = tails[il];
             std::fill(acc.begin(), acc.end(), 0.0);
             for (int64_t p = 0; p < t.n; p++) {
-                const float * row = &t.rows[p * t.n_streams * n_embd];
-                for (int64_t k = 0; k < t.n_streams; k++) {
+                const float * row = &t.rows[p * n_streams * n_embd];
+                for (int64_t k = 0; k < n_streams; k++) {
                     for (int64_t i = 0; i < n_embd; i++) {
                         acc[i] += row[k * n_embd + i];
                     }
@@ -60,7 +61,7 @@ struct capture_state {
             }
             float * out = &last[il * n_embd];
             for (int64_t i = 0; i < n_embd; i++) {
-                out[i] = (float) (acc[i] / (t.n_streams * t.n));
+                out[i] = (float) (acc[i] / (n_streams * t.n));
             }
         }
     }
@@ -94,12 +95,14 @@ static bool on_eval(ggml_tensor * t, bool ask, void * user_data) {
     if (il >= s->n_layer) {
         return true;
     }
-    const bool    wide      = t->ne[2] > 1;
-    const int64_t n_streams = wide ? t->ne[1] : 1;
-    const size_t  tok_nb    = wide ? t->nb[2] : t->nb[1];
-    const int64_t n_tokens  = wide ? t->ne[2] : t->ne[1];
-    if (t->type != GGML_TYPE_F32 || t->ne[0] != s->n_embd || t->nb[0] != sizeof(float) ||
-        (wide && t->nb[1] != s->n_embd * sizeof(float))) {
+    // the arch, not the shape, says whether a tensor is wide: in a ubatch of one
+    // token, or one cropped to a single output row, [n_embd, n_streams, 1] has
+    // the shape of n_streams tokens.
+    const bool    wide     = s->n_streams > 1;
+    const size_t  tok_nb   = wide ? t->nb[2] : t->nb[1];
+    const int64_t n_tokens = wide ? t->ne[2] : t->ne[1];
+    if (t->type != GGML_TYPE_F32 || t->ne[0] != s->n_embd || t->nb[0] != sizeof(float) || t->ne[wide ? 3 : 2] != 1 ||
+        (wide && (t->ne[1] != s->n_streams || t->nb[1] != s->n_embd * sizeof(float)))) {
         if (!s->warned) {
             fprintf(stderr, "warning: %s is not a contiguous f32 residual of width n_embd, not captured\n", t->name);
             s->warned = true;
@@ -107,7 +110,7 @@ static bool on_eval(ggml_tensor * t, bool ask, void * user_data) {
         return true;
     }
     layer_tail &  tail  = s->tails[il];
-    const int64_t row   = n_streams * s->n_embd;
+    const int64_t row   = s->n_streams * s->n_embd;
     const int64_t n_new = std::min(s->positions, n_tokens);
     const int64_t n_old = std::min(tail.n, s->positions - n_new);
     tail.rows.resize(s->positions * row);
@@ -115,9 +118,8 @@ static bool on_eval(ggml_tensor * t, bool ask, void * user_data) {
     for (int64_t p = 0; p < n_new; p++) {
         ggml_backend_tensor_get(t, &tail.rows[(n_old + p) * row], (n_tokens - n_new + p) * tok_nb, row * sizeof(float));
     }
-    tail.n         = n_old + n_new;
-    tail.n_streams = n_streams;
-    s->seen[il]    = true;
+    tail.n      = n_old + n_new;
+    s->seen[il] = true;
     return true;
 }
 
@@ -258,10 +260,23 @@ static std::vector<float> mean_of(const std::vector<double> & sum, size_t n) {
     return out;
 }
 
+// the residual streams per token of a hyper-connection arch, or 1.
+static int64_t hyper_connection_streams(const llama_model * model) {
+    char arch[128] = {};
+    char count[32] = {};
+    llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
+    const std::string key = std::string(arch) + ".hyper_connection.count";
+    if (llama_model_meta_val_str(model, key.c_str(), count, sizeof(count)) <= 0) {
+        return 1;
+    }
+    return std::max<int64_t>(1, strtoll(count, nullptr, 10));
+}
+
 // a context whose eval callback fills state, with --lora applied if given.
 static llama_context * open_context(const args & a, llama_model * model, capture_state & state) {
     state.n_embd    = llama_model_n_embd(model);
     state.n_layer   = llama_model_n_layer(model);
+    state.n_streams = hyper_connection_streams(model);
     state.positions = a.i32("--positions", 1);
     if (state.positions < 1) {
         fatal("--positions must be at least 1");

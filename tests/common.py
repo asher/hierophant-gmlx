@@ -28,6 +28,8 @@ MOE_Q8 = ROOT / "models" / "stories15M_MOE-Q8_0.gguf"
 FOREIGN_LORA = ROOT / "models" / "moe_shakespeare15M.gguf"
 TIED = ROOT / "models" / "SmolLM2-135M-Instruct-Q8_0.gguf"
 TIED_Q4 = ROOT / "models" / "SmolLM2-135M-Instruct-Q4_K_M.gguf"
+# random weights in a hyper-connection arch, whose residual is [n_embd, streams, tokens]
+WIDE = ROOT / "models" / "qwen4exp-moe.gguf"
 HARMFUL = DATA / "harmful-train.txt"
 HARMLESS = DATA / "harmless-train.txt"
 N_PROMPTS = 8

@@ -16,7 +16,9 @@
   through the c++ code under test.
 - prefer an end-to-end test against a real gguf over a unit test. the tiny
   models in `scripts/fetch_models.py` cover a dense model with tied
-  embeddings and a mixture-of-experts model with untied embeddings.
+  embeddings and a mixture-of-experts model with untied embeddings. `make
+  models` also writes a random-weight qwen4exp model with llama.cpp's
+  `test-llama-archs`, for a hyper-connection arch's wide residual.
 - `scripts/hierophant_search.py` mirrors the curve formula in
   `src/adapter.cpp`; change both together. `tests/test_search.py` checks
   that they agree.

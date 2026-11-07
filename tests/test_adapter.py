@@ -16,6 +16,7 @@ from common import (
     N_PROMPTS,
     ROOT,
     TIED,
+    WIDE,
     Reader,
     adapter_direction,
     capture,
@@ -515,6 +516,14 @@ class CaptureAcrossUbatches(unittest.TestCase):
 
     def test_positions_past_the_prompt_average_all_of_it(self):
         self.assertEqual(Reader(self.past).tensor("harmless_rows"), Reader(self.split[64]).tensor("harmless_rows"))
+
+
+class WideCaptureAcrossUbatches(CaptureAcrossUbatches):
+    """the same in a hyper-connection arch, whose ubatch of one token holds a
+    [n_embd, streams, 1] residual."""
+
+    model = WIDE
+    word = "abcde"  # llama.cpp's test tokenizer cuts text into 5-byte tokens
 
 
 class CaptureSets(unittest.TestCase):
