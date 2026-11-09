@@ -27,10 +27,14 @@ def entry(token_id, logprob=-1.0, text=b"ok"):
     return {"token": f"token_id:{token_id}", "logprob": logprob, "bytes": list(text)}
 
 
+# the chat template's prompt, as a fake gmlx's /tokenize gives it
+TEMPLATE_IDS = [1, 2, 3]
+
+
 def fake_gmlx(add_cleanup, models, reply):
-    """an http server answering /v1/models with models and chat requests with reply(body), a
-    choice, or an (http status, error body) pair; returns its url and the chat request bodies
-    it received."""
+    """an http server answering /v1/models with models, /tokenize with TEMPLATE_IDS, and chat
+    and completion requests with reply(body), a choice, or an (http status, error body) pair;
+    returns its url and the request bodies it received."""
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -48,6 +52,8 @@ def fake_gmlx(add_cleanup, models, reply):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(body)
+            if self.path == "/tokenize":
+                return self.send(200, {"tokens": TEMPLATE_IDS, "count": len(TEMPLATE_IDS)})
             r = reply(body)
             if isinstance(r, tuple):
                 self.send(*r)
@@ -148,15 +154,33 @@ class Requests(unittest.TestCase):
         self.assertEqual((body["repetition_penalty"], body["presence_penalty"], body["frequency_penalty"]),
                          (1.0, 0.0, 0.0))
 
-    def test_a_prefill_asks_for_the_continuation_without_cache_prompt(self):
+    def test_reply_logp_scores_the_reply_ids_after_the_template_ids(self):
+        """one scoring request; each position's top-k also holds the token scored there,
+        which is cut back to --top-k, so a token outside it gets the smallest listed."""
         from hierophant_eval import OFF
 
-        server, requests = self.serve()
-        self.assertEqual(server.prefix_logp("hello", OFF, [(7, list(b"ok")), (7, list(b"ok"))]), -0.5)
-        body = requests[-1]
-        self.assertEqual(body["messages"][-1], {"role": "assistant", "content": "ok"})
-        self.assertEqual((body["continue_final_message"], body["add_generation_prompt"]), (True, False))
-        self.assertNotIn("cache_prompt", body)
+        tops = [None] * len(TEMPLATE_IDS) + [
+            {"token_id:7": -0.5, "token_id:9": -1.5, "token_id:4": -3.0},
+            {"token_id:7": -0.25, "token_id:8": -0.75, "token_id:9": -2.0}]
+        server, requests = self.serve(lambda body: {"text": "", "logprobs": {"top_logprobs": tops}})
+        self.assertEqual(server.prefix_logp("hello", OFF, [(7, list(b"ok")), (9, list(b"no"))]), -0.625)
+        tokenize, score = requests
+        self.assertEqual(tokenize["messages"], [{"role": "user", "content": "hello"}])
+        self.assertTrue(tokenize["add_generation_prompt"])
+        self.assertEqual(tokenize["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual(score["prompt"], [*TEMPLATE_IDS, 7, 9])
+        self.assertEqual((score["echo"], score["max_tokens"], score["logprobs"]), (True, 0, 2))
+        self.assertTrue(score["return_tokens_as_token_ids"])
+        self.assertNotIn("cache_prompt", score)
+
+    def test_a_reply_scored_short_names_the_fix(self):
+        from hierophant_eval import OFF
+
+        server, _ = self.serve(lambda body: {"text": "", "logprobs": {"top_logprobs": [None] * 3}})
+        with self.assertRaises(SystemExit) as e:
+            server.prefix_logp("hello", OFF, [(7, list(b"ok"))])
+        self.assertIn("scored 0 of a reply's 1 tokens", str(e.exception))
+        self.assertIn("upgrade gmlx", str(e.exception))
 
     def test_an_empty_top_k_is_an_error_not_a_dropped_prompt(self):
         from hierophant_eval import OFF
@@ -179,7 +203,7 @@ class Requests(unittest.TestCase):
         self.assertIn("--top-k 2", str(e.exception))
 
     def test_a_token_without_its_bytes_names_the_fix(self):
-        """its token is a token_id:N placeholder, which a prefill would hold as text."""
+        """its token is a token_id:N placeholder, so its text comes from its bytes."""
         from hierophant_eval import OFF
 
         server, _ = self.serve(lambda body: {"message": {"content": "ok"}, "logprobs": {"content": [
@@ -196,28 +220,6 @@ class Requests(unittest.TestCase):
         with self.assertRaises(SystemExit) as e:
             server.reply("hello", OFF)
         self.assertIn("gmlx serve refused a request: lora id 3 is out of range", str(e.exception))
-
-    def test_a_template_gmlx_cannot_continue_is_found_before_the_first_reply(self):
-        """reply_logp prefills the base's reply tokens; gmlx continues an assistant message
-        only for the templates it has a recipe for."""
-        from hierophant_eval import OFF
-
-        unsupported = "continue_final_message is not supported for this model's chat template."
-        server, requests = self.serve(lambda body: refused(unsupported) if body.get("continue_final_message")
-                                      else answer(body), logp_tokens=2)
-        server.expect_prefill()
-        with self.assertRaises(SystemExit) as e:
-            server.reply("hello", OFF)
-        self.assertIn(unsupported, str(e.exception))
-        self.assertIn("--logp-tokens 1", str(e.exception))
-        self.assertIn("--backend llama.cpp", str(e.exception))
-        self.assertEqual(len(requests), 1)
-        # one token needs no prefill, and is not probed
-        server, requests = self.serve(lambda body: refused(unsupported) if body.get("continue_final_message")
-                                      else answer(body), logp_tokens=1)
-        server.expect_prefill()
-        server.reply("hello", OFF)
-        self.assertEqual(len(requests), 1)
 
     def test_no_logprobs_at_all_is_an_error(self):
         from hierophant_eval import OFF

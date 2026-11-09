@@ -225,10 +225,8 @@ backend refuses to continue on the other. hierophant checks for each gmlx
 feature before it first uses it and says to upgrade gmlx when one is
 missing.
 
-reply log-probabilities past the first token need gmlx to continue an
-assistant reply, which it does only for chat templates it knows; for other
-models use `--logp-tokens 1`. gmlx takes expert lora only on the down
-projections, the only expert tensors hierophant edits.
+gmlx takes expert lora only on the down projections, the only expert
+tensors hierophant edits.
 
 ## step by step
 

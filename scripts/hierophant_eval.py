@@ -238,9 +238,6 @@ class Server:
     def check(self):
         """what a backend checks of a running server before the first request."""
 
-    def expect_prefill(self):
-        """the requests to come continue an assistant message: reply_logp prefills the
-        base's reply tokens, which llama-server does for every template."""
 
     def effort_key(self):
         runtime = self.runtime()
@@ -443,7 +440,6 @@ class GmlxServer(Server):
     def __init__(self, args, adapters=None, cache=None):
         super().__init__(args, adapters, cache)
         self.tmp = self.log_path = self.version_line = None
-        self.prefills = self.prefill_checked = False
         self.command = gmlx_command(args.gmlx)
         if args.top_k > GMLX_TOP_K:
             sys.exit(f"error: gmlx returns at most {GMLX_TOP_K} top logprobs; lower --top-k")
@@ -539,41 +535,6 @@ class GmlxServer(Server):
         if got != [file_sha(self.cache, a) for a in self.adapters]:
             sys.exit(f"error: {entry['id']} at {self.url} loads adapters {[x['name'] for x in entry['adapters']]} "
                      f"that are not --lora {[Path(x).name for x in self.adapters]} in order (by sha256)")
-        if self.prefills:
-            self.check_prefill()
-
-    def expect_prefill(self):
-        """gmlx continues an assistant message only for the chat templates it has a recipe
-        for, so one is asked for before the first request, once the server is up."""
-        if getattr(self.args, "logp_tokens", 0) < 2:
-            return  # the first token of a reply is scored without a prefill
-        with self.lock:
-            self.prefills = True
-            if self.started:
-                self.check_prefill()
-
-    def check_prefill(self):
-        if self.prefill_checked:
-            return
-        messages = [*self.messages("hi"), {"role": "assistant", "content": "hi"}]
-        try:
-            post(self.url + "/v1/chat/completions",
-                 self.body(messages, OFF, False, max_tokens=1, logprobs=True, top_logprobs=1))
-        except urllib.error.HTTPError as e:
-            sys.exit(f"error: gmlx serve cannot prefill this model's replies: {gmlx_error(e)}\n"
-                     "reply_logp needs it past its first token: rerun with --logp-tokens 1, or --backend llama.cpp")
-        self.prefill_checked = True
-
-    def chat(self, messages, loras, think=False, **extra):
-        """llama-server's chat, but a request gmlx refuses exits with its reason."""
-        self.start()
-        try:
-            return post(self.url + "/v1/chat/completions", self.body(messages, loras, think, **extra))["choices"][0]
-        except urllib.error.HTTPError as e:
-            sys.exit(f"error: gmlx serve refused a request: {gmlx_error(e)}")
-        except OSError:
-            self.check_alive()
-            raise
 
     def entry(self):
         """this model's /v1/models entry: --url-model's at --url, or the one started here;
@@ -598,13 +559,13 @@ class GmlxServer(Server):
             self.tmp.cleanup()
             self.tmp = None
 
-    def body(self, messages, loras, think, **extra):
-        """llama-server's request, as gmlx takes it: lora as llama-server gets it, scale 0
-        included, where adapters are loaded (gmlx runs the ones a non-empty list leaves out
-        at 0, and every one at its entry's default strength without one) and left out where
-        none are (gmlx refuses it there); no cache_prompt (gmlx keeps its own prompt
-        cache); and logprobs naming token ids, without penalties."""
-        b = super().body(messages, loras, think, **extra)
+    def params(self, loras, **extra):
+        """llama-server's request fields, as gmlx takes them: lora as llama-server gets it,
+        scale 0 included, where adapters are loaded (gmlx runs the ones a non-empty list
+        leaves out at 0, and every one at its entry's default strength without one) and left
+        out where none are (gmlx refuses it there); no cache_prompt (gmlx keeps its own
+        prompt cache); and logprobs naming token ids, without penalties."""
+        b = super().params(loras, **extra)
         b.pop("cache_prompt", None)
         lora = b.pop("lora")
         if self.adapters:
@@ -614,6 +575,43 @@ class GmlxServer(Server):
         if b.get("logprobs"):
             b.update(return_tokens_as_token_ids=True, **NEUTRAL_PENALTIES)
         return b
+
+    def request(self, path, body):
+        """llama-server's request, but one gmlx refuses exits with its reason."""
+        try:
+            return super().request(path, body)
+        except urllib.error.HTTPError as e:
+            sys.exit(f"error: gmlx serve refused a request: {gmlx_error(e)}")
+
+    def prefix_logp(self, prompt, loras, prefix):
+        """llama-server's reply_logp in one request: gmlx scores a prompt's tokens. the chat
+        template's prompt comes from /tokenize as ids, as the reply was generated from it
+        (thinking off), and /v1/completions scores it with the reply's ids after it. each
+        position's top-k also holds the token scored there, so it is cut back to --top-k
+        by logprob, and a token outside it gets the smallest listed logprob, as on
+        llama-server."""
+        if not prefix:
+            return None
+        tokenize = {"messages": self.messages(prompt), "add_generation_prompt": True,
+                    "chat_template_kwargs": {"enable_thinking": False}}
+        model = getattr(self.args, "url_model", "") if self.args.url else GMLX_MODEL
+        template = self.request("/tokenize", {**tokenize, **({"model": model} if model else {})})["tokens"]
+        ids = [token for token, _ in prefix]
+        c = self.request("/v1/completions", self.params(loras, prompt=[*template, *ids], echo=True,
+                                                        logprobs=self.args.top_k, max_tokens=0))
+        tops = ((c["choices"][0].get("logprobs") or {}).get("top_logprobs") or [])[len(template):]
+        if len(tops) != len(ids):
+            self.upgrade(f"scored {len(tops)} of a reply's {len(ids)} tokens")
+        total = 0.0
+        for token, top in zip(ids, tops):
+            ranked = sorted(((self.token_id({"token": k}), v) for k, v in (top or {}).items()),
+                            key=lambda kv: kv[1], reverse=True)
+            if len(ranked) < self.args.top_k:
+                sys.exit(f"error: gmlx sent {len(ranked)} top logprobs, not --top-k {self.args.top_k}; "
+                         f"is its TOP_LOGPROBS_K below --top-k {self.args.top_k}?")
+            top = dict(ranked[:self.args.top_k])
+            total += top.get(token, min(top.values()))
+        return total / len(ids)
 
     def logprob_tokens(self, c):
         """gmlx returns an entry for every token, the last included, so none is an error."""
@@ -639,7 +637,7 @@ class GmlxServer(Server):
         return {self.token_id(t): t["logprob"] for t in top}
 
     def token_bytes(self, entry):
-        """gmlx names a token by its id here, so a prefill needs its bytes."""
+        """gmlx names a token by its id here, so its text is read from its bytes."""
         piece = entry.get("bytes")
         if not isinstance(piece, list):
             self.upgrade("sent no token bytes for a logprob token")
@@ -795,7 +793,6 @@ def score(server, pool, judge, loras, harmful, harmless, base=None, label=None):
     the "dists" and "prefixes" keys feed later comparisons and are not saved.
     with a label, each stage reports its progress; with --progress, every stage draws a bar."""
     bar = getattr(server.args, "progress", False)
-    server.expect_prefill()
 
     def stage(name, fn, *items):
         what = f"{label} {name}" if label else name if bar else None

@@ -99,8 +99,10 @@ small r component.
   one token, where the model generated several (smollm2's "\n\n" is one
   token at the end of a text and two before a letter). llama-server has no
   prompt log-probs, but with prompt caching each request only processes one
-  new token. at scale 0 it reproduces the generation's own log-probabilities
-  (`tests/test_eval.py` checks this). the cache keys of a stage measured a
+  new token. gmlx scores prompt tokens, so under `--backend gmlx` one
+  `/v1/completions` request with `echo` scores every reply token at once,
+  after the template's ids from `/tokenize`. at scale 0 it reproduces the
+  generation's own log-probabilities (`tests/test_eval.py` checks this). the cache keys of a stage measured a
   new way carry a revision (`CACHE_REVISIONS`), so a cache from before
   measures that stage again.
 - with `--keep-rows`, `--harmless-pcs K` finds the harmless rows' top
