@@ -157,6 +157,11 @@ def get(url, timeout=REQUEST_TIMEOUT):
         return json.load(r)
 
 
+class StreamError(Exception):
+    """an error event in place of a streamed reply's next chunk: gmlx serve sends one when
+    it sheds a request mid-reply under memory pressure."""
+
+
 def post_stream(url, body):
     """post a chat completion streamed, so the timeout bounds the wait for each token and
     not the whole reply; returns the response it adds up to."""
@@ -168,7 +173,10 @@ def post_stream(url, body):
             data = line.decode().removeprefix("data: ").strip()
             if not data or data == "[DONE]" or not line.startswith(b"data: "):
                 continue
-            c = json.loads(data)["choices"][0]
+            chunk = json.loads(data)
+            if not chunk.get("choices") and "error" in chunk:
+                raise StreamError(chunk["error"])
+            c = chunk["choices"][0]
             for k, v in c.get("delta", {}).items():
                 if isinstance(v, str):
                     message[k] = message.get(k, "") + v
@@ -716,6 +724,9 @@ class GmlxServer(Server):
             return super().request(path, body, stream)
         except urllib.error.HTTPError as e:
             sys.exit(f"error: gmlx serve refused a request: {gmlx_error(e)}")
+        except StreamError as e:
+            err = e.args[0]
+            sys.exit(f"error: gmlx serve dropped a reply: {err.get('message', err) if isinstance(err, dict) else err}")
 
     def prefix_logp(self, prompt, loras, prefix):
         """llama-server's reply_logp in one request: gmlx scores a prompt's tokens. the chat

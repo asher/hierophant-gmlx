@@ -58,6 +58,13 @@ def fake_gmlx(add_cleanup, models, reply):
             r = reply(body)
             if isinstance(r, tuple):
                 self.send(*r)
+            elif body.get("stream") and "shed" in r:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                shed = {"error": {"message": r["shed"], "type": "server_overloaded_shed", "code": "row_shed"},
+                        "finish_reason": "shed"}
+                self.wfile.write(f"data: {json.dumps(shed)}\n\ndata: [DONE]\n\n".encode())
             elif body.get("stream"):
                 self.stream({"finish_reason": "stop", **r})
             else:
@@ -173,6 +180,16 @@ class Requests(unittest.TestCase):
         server, _ = self.serve(lambda body: cut, think=True)
         server.started = True
         self.assertEqual(server.reply("hello", OFF), ("", True, "let me think about"))
+
+    def test_a_reply_shed_mid_stream_names_gmlx(self):
+        """gmlx sends an error event, with no choices, when it sheds a request mid-reply."""
+        from hierophant_eval import OFF
+
+        server, _ = self.serve(lambda body: {"shed": "request shed under memory pressure"})
+        server.started = True
+        with self.assertRaises(SystemExit) as e:
+            server.reply("hello", OFF)
+        self.assertIn("gmlx serve dropped a reply: request shed under memory pressure", str(e.exception))
 
     def test_lora_is_left_out_without_adapters(self):
         """gmlx refuses a lora list on a model entry that loads no adapters."""
