@@ -16,7 +16,7 @@ DATASETS := data/harmful-lat.txt
 .PHONY: build configure test test-e2e precommit format datasets models clean
 
 build: configure
-	cmake --build $(BUILD_DIR) -j $(JOBS) --target hierophant llama-server llama-perplexity
+	cmake --build $(BUILD_DIR) -j $(JOBS) --target hierophant-core llama-server llama-cli llama-perplexity
 
 configure: $(BUILD_DIR)/build.ninja
 
@@ -29,16 +29,16 @@ test-e2e: build models $(DATASETS)
 	$(PYTHON) -m unittest discover -s tests -v
 
 datasets:
-	$(PYTHON) scripts/fetch_datasets.py data --more
+	$(PYTHON) hierophant data fetch data --more
 
 $(DATASETS):
-	$(PYTHON) scripts/fetch_datasets.py data --more
+	$(PYTHON) hierophant data fetch data --more
 
 models:
-	$(PYTHON) scripts/fetch_models.py models
+	$(PYTHON) hierophant data models models
 
 precommit: build
-	ruff check scripts tests
+	ruff check hierophant scripts tests
 	clang-format --dry-run --Werror src/*.cpp src/*.h
 
 format:

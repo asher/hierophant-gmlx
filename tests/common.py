@@ -5,10 +5,12 @@ import math
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,7 +21,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from gguf_lite import Reader
 
 BIN = ROOT / "build" / "bin"
-HIEROPHANT = BIN / "hierophant"
+CLI = ROOT / "hierophant"
+HIEROPHANT = BIN / "hierophant-core"
 LLAMA_SERVER = BIN / "llama-server"
 LLAMA_PERPLEXITY = BIN / "llama-perplexity"
 DATA = ROOT / "data"
@@ -68,14 +71,89 @@ exit 1
 
 
 def offline(add_cleanup):
-    """the options of a rerun that must need no server and no kl run: a missing llama-server
-    and llama-perplexity, or under gmlx a gmlx that answers only --version."""
+    """the options of a rerun that must need no server and no kl run: a missing llama-server,
+    or under gmlx a gmlx that answers only --version."""
     if not ON_GMLX:
-        return ["--server", "/nonexistent/llama-server", "--perplexity", "/nonexistent/llama-perplexity"]
+        return ["--server", "/nonexistent/llama-server"]
     stub = tmpdir(add_cleanup) / "gmlx"
     stub.write_text(VERSION_ONLY.format(gmlx=shlex.quote(shutil.which(GMLX) or GMLX)))
     stub.chmod(0o755)
     return ["--backend", "gmlx", "--gmlx", str(stub)]
+
+
+def processes():
+    """{pid: (parent pid, state, command line)} of every process: from /proc, or from ps
+    where there is none (macos)."""
+    if not Path("/proc").is_dir():
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,stat=,command="], capture_output=True, text=True,
+                             check=True).stdout
+        rows = (line.split(None, 3) for line in out.splitlines())
+        return {int(r[0]): (int(r[1]), r[2][0], r[3] if len(r) > 3 else "") for r in rows if len(r) >= 3}
+    procs = {}
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+            cmd = (stat.parent / "cmdline").read_bytes().replace(b"\0", b" ").decode()
+        except (OSError, IndexError):
+            continue
+        procs[int(stat.parent.name)] = (int(fields[1]), fields[0], cmd)
+    return procs
+
+
+def descendants(pid):
+    """{pid: command line} of every process under pid."""
+    procs = processes()
+    out, todo = {}, [pid]
+    while todo:
+        p = todo.pop()
+        for child, (parent, _, cmd) in procs.items():
+            if parent == p:
+                out[child] = cmd
+                todo.append(child)
+    return out
+
+
+def alive(pid):
+    proc = processes().get(pid)
+    return proc is not None and proc[1] != "Z"
+
+
+def interrupt(cmd, marker, sig, group, timeout=120):
+    """run cmd in a session of its own, send sig (to its whole group, as ctrl-c does, or to
+    it alone, as kill does) once marker is in its output, and return the completed process
+    and the command lines of the processes under it then that outlived it. the process
+    carries stop_seconds, from the signal to its exit."""
+    p = subprocess.Popen(list(map(str, cmd)), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         start_new_session=True)
+    out = bytearray()
+    reader = threading.Thread(target=lambda: [out.extend(b) for b in iter(lambda: p.stdout.read1(4096), b"")])
+    reader.start()
+    deadline = time.monotonic() + timeout
+    while marker.encode() not in out and p.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if marker.encode() not in out:
+        os.killpg(p.pid, signal.SIGKILL)
+        reader.join()
+        raise AssertionError(f"{marker!r} never printed:\n{out.decode(errors='replace')}")
+    kids = descendants(p.pid)
+    sent = time.monotonic()
+    if group:
+        os.killpg(p.pid, sig)
+    else:
+        p.send_signal(sig)
+    try:
+        p.wait(timeout)
+        stop_seconds = time.monotonic() - sent
+        left = [cmd for pid, cmd in kids.items() if alive(pid)]
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        reader.join()
+    done = subprocess.CompletedProcess(p.args, p.returncode, out.decode(errors="replace"), "")
+    done.stop_seconds = stop_seconds
+    return done, left
 
 
 def run(*args):
@@ -93,10 +171,12 @@ def tmpdir(add_cleanup):
     return Path(d.name)
 
 
-def fake_openai(add_cleanup, reply):
+def fake_openai(add_cleanup, reply, pause=0):
     """an openai-compatible chat endpoint answering reply(request body), which is
     the content, a whole choice ({"message": ..., "finish_reason": ...}) or an http
-    error status. returns its base url and the list of request bodies it received.
+    error status. a streamed request gets the choice as server-sent events, reasoning,
+    content and finish reason apart, pause seconds before each; an unstreamed one waits
+    as long as those would all take. returns its base url and the request bodies.
 
     llama-server's /apply-template and /completion are faked on top of it: the template
     is the messages as json, and a completion of a prompt that starts with it is answered
@@ -120,6 +200,9 @@ def fake_openai(add_cleanup, reply):
                 {"message": {"content": r}, "finish_reason": "stop"}
             if isinstance(r, int):
                 return self.send(status, {"error": {"code": status}})
+            if body.get("stream"):
+                return self.stream(choice)
+            time.sleep(pause * 3)
             if self.path == "/completion":
                 probs = (choice.get("logprobs") or {}).get("content")
                 return self.send(200, {"content": choice["message"]["content"],
@@ -133,6 +216,19 @@ def fake_openai(add_cleanup, reply):
             self.send_header("Content-Length", str(len(out)))
             self.end_headers()
             self.wfile.write(out)
+
+        def stream(self, choice):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            m = choice["message"]
+            for piece in ({"delta": {"reasoning_content": m.get("reasoning_content") or ""}},
+                          {"delta": {"content": m.get("content") or ""}},
+                          {"delta": {}, "finish_reason": choice["finish_reason"]}):
+                time.sleep(pause)
+                self.wfile.write(f"data: {json.dumps({'choices': [piece]})}\n\n".encode())
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
 
         def log_message(self, *args):
             pass

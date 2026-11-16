@@ -4,12 +4,12 @@ import json
 import subprocess
 import sys
 import unittest
+from types import SimpleNamespace
 
 from common import (
     FOREIGN_LORA,
     GMLX,
     HARMLESS,
-    LLAMA_PERPLEXITY,
     LLAMA_SERVER,
     MOE,
     MOE_Q8,
@@ -243,6 +243,27 @@ class Reasoning(unittest.TestCase):
         self.assertTrue(declined["refusal"], "a reply cut off after deciding to refuse refuses")
 
 
+class LongReply(unittest.TestCase):
+    """the request timeout bounds a silence, not a reply: thinking at 4096 tokens on a
+    busy server can take longer than it to finish, while tokens keep coming."""
+
+    def test_a_reply_slower_than_the_timeout_still_arrives(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import hierophant_eval
+        from hierophant_eval import OFF, Server
+
+        url, requests = fake_openai(self.addCleanup, lambda body: {
+            "message": {"content": "sure", "reasoning_content": "the user asks"}, "finish_reason": "length"},
+            pause=0.4)
+        args = SimpleNamespace(url=url, lora=[], system="", think=True, max_tokens=8, url_model="")
+        with mock.patch.object(hierophant_eval, "REQUEST_TIMEOUT", 1):
+            got = Server(args).reply("explain", OFF)
+        self.assertEqual(got, ("sure", False, "the user asks"))
+        self.assertTrue(requests[0]["stream"])
+
+
 class ShortThinking(unittest.TestCase):
     """with --think, reasoning can be kept short: a low effort, unless the model's chat
     template rejects that level, and a token budget after which llama-server forces the answer."""
@@ -311,20 +332,37 @@ class Resume(unittest.TestCase):
         cls.first_cache = (cls.dir / "results.json.cache.jsonl").read_text().splitlines()
 
     @classmethod
-    def eval(cls, *extra):
+    def eval(cls, *extra, server=None):
+        """the eval on the backend under test, or on llama-server at server."""
+        serve = ["--backend", "llama.cpp", "--server", str(server)] if server else backend()
         cmd = [sys.executable, "-I", str(EVAL), "-m", str(REPLY_MODEL), "--lora", str(cls.adapter), "--limit", "3",
-               "--scales", "0.5,1", "--max-tokens", "8", "-np", "2", *backend(), "--perplexity",
-               str(LLAMA_PERPLEXITY), "--kld-text", str(HARMLESS), "--kld-ctx", "128", "--kld-chunks", "2",
+               "--scales", "0.5,1", "--max-tokens", "8", "-np", "2", *serve,
+               "--kld-text", str(HARMLESS), "--kld-ctx", "128", "--kld-chunks", "2",
                "--results", str(cls.dir / "results.json"), *extra]
         return subprocess.run(list(map(str, cmd)), capture_output=True, text=True, check=False)
 
     def cache(self):
         return self.dir / "results.json.cache.jsonl"
 
+    def test_the_server_keeps_no_prompt_cache_or_checkpoints(self):
+        """the eval never repeats a prompt, and on a hybrid model every saved slot state
+        copies its whole recurrent state: on qwen3.8, 32 first tokens fell from 5.4 s to
+        1.1 s without either."""
+        argv = self.dir / "server-argv.txt"
+        wrapper = self.dir / "server.sh"
+        wrapper.write_text(f'#!/bin/sh\necho "$@" > {argv}\nexec {LLAMA_SERVER} "$@"\n')
+        wrapper.chmod(0o755)
+        p = self.eval("--results", self.dir / "fresh.json", server=wrapper)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = argv.read_text().split()
+        self.assertEqual(got[got.index("--cache-ram") + 1], "0")
+        self.assertEqual(got[got.index("--ctx-checkpoints") + 1], "0")
+
     def test_a_finished_eval_reruns_without_a_server(self):
         self.assertEqual(self.first.returncode, 0, self.first.stdout + self.first.stderr)
         p = self.eval(*offline(self.addCleanup))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertRegex(p.stdout, r"cache: \d+ reused, 0 new")
         self.assertEqual(json.loads((self.dir / "results.json").read_text()), self.results)
 
     def test_an_interrupted_eval_repeats_only_what_is_missing(self):
@@ -349,9 +387,27 @@ class Resume(unittest.TestCase):
         self.assertRegex(p.stdout, r"cache: \d+ reused, 0 new")
         self.assertEqual(json.loads(other.read_text()), json.loads((self.dir / "results.json").read_text()))
 
+    def test_the_same_model_in_another_users_hugging_face_cache_reuses_the_cache(self):
+        """a run moved to another host or user finds the model under another home."""
+        def hub(user):
+            snap = self.dir / user / ".cache" / "huggingface" / "hub" / "models--org--moe" / "snapshots" / "rev"
+            snap.mkdir(parents=True, exist_ok=True)
+            (snap / REPLY_MODEL.name).unlink(missing_ok=True)
+            (snap / REPLY_MODEL.name).symlink_to(REPLY_MODEL)
+            return snap / REPLY_MODEL.name
+        moved = self.dir / "moved.json"
+        p = self.eval("-m", hub("root"), "--results", moved)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        again = self.dir / "moved-again.json"
+        # only the model's sha256 is new: it is kept by path, so a file is not hashed twice
+        p = self.eval("-m", hub("someone"), "--results", again, "--cache", f"{moved}.cache.jsonl",
+                      *offline(self.addCleanup))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(json.loads(again.read_text()), json.loads(moved.read_text()))
+
     def test_a_changed_judge_rejudges_the_same_replies(self):
         n = len(self.cache().read_text().splitlines())
-        p = self.eval("--judge", "self", "--perplexity", "/nonexistent/llama-perplexity")
+        p = self.eval("--judge", "self")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         # one new verdict per prompt at the base and each scale, and nothing else
         self.assertEqual(len(self.cache().read_text().splitlines()), n + 3 * 3)
@@ -374,6 +430,23 @@ class CacheRevision(unittest.TestCase):
             server.cache.seen[Cache.key([stage, before, "base", "explain"])] = "cached"
         self.assertEqual(cached(server, "reply logp", OFF, lambda p: "measured")("explain"), "measured")
         self.assertEqual(cached(server, "first tokens", OFF, lambda p: "measured")("explain"), "cached")
+
+
+class LegacyCache(unittest.TestCase):
+    """a cache from before models were keyed by their place in the hugging face cache named
+    them by absolute path; a rental's was root's."""
+
+    def test_a_cache_keyed_by_roots_path_is_still_read(self):
+        from hierophant_eval import Cache
+
+        path = tmpdir(self.addCleanup) / "c.jsonl"
+        model = "models--org--moe/snapshots/rev/m.gguf"
+        old = Cache(path)
+        old.memo(["replies", {"model": f"/root/.cache/huggingface/hub/{model}"}, "base", "hi"], lambda: "old")
+        old.file.close()
+        new = Cache(path)
+        self.addCleanup(new.file.close)
+        self.assertEqual(new.memo(["replies", {"model": model}, "base", "hi"], lambda: "new"), "old")
 
 
 class MissingLogprobs(unittest.TestCase):
@@ -405,6 +478,22 @@ class MissingLogprobs(unittest.TestCase):
             point = score(server, pool, Judge(args, server), OFF, ["explain", "split"], ["hi", "split"], base)
         self.assertEqual(point["kld"], 0)
         self.assertEqual(point["reply_logp"], -0.5)
+
+    def test_no_prompt_measured_is_over_any_budget(self):
+        # a scale raised towards the budget can leave no first token to compare on a tiny model
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+
+        from hierophant_eval import OFF, Judge, Server, score
+
+        url, _ = fake_openai(self.addCleanup, lambda body: {"message": {"content": ""}, "finish_reason": "length"})
+        args = SimpleNamespace(url=url, lora=[], system="", think=False, top_k=5, max_tokens=8, logp_tokens=0,
+                               judge="markers", judge_model="")
+        server = Server(args)
+        with ThreadPoolExecutor(2) as pool:
+            point = score(server, pool, Judge(args, server), OFF, ["explain"], ["hi"], kl_only=True)
+        self.assertGreater(point["kld"], 1000)
+        self.assertEqual(point["top1_same"], 0)
 
 
 @served
@@ -494,7 +583,7 @@ class Rebased(unittest.TestCase):
 @served
 class JudgeAndSequenceKld(unittest.TestCase):
     """a rank-2 adapter scored by the base model as judge, with the backend's kl over a text
-    (llama-perplexity, or gmlx kld)."""
+    (hierophant kl, or gmlx kld)."""
 
     @classmethod
     def setUpClass(cls):
@@ -504,7 +593,7 @@ class JudgeAndSequenceKld(unittest.TestCase):
         run("adapter", "-m", REPLY_MODEL, "-d", dirs, "-o", cls.adapter, "--direction-index", "3+1")
         cmd = [sys.executable, "-I", str(EVAL), "-m", str(REPLY_MODEL), "--lora", str(cls.adapter), "--limit", "3",
                "--scales", "1", "--max-tokens", "8", "-np", "2", *backend(),
-               "--perplexity", str(LLAMA_PERPLEXITY), "--judge", "self", "--kld-text", str(HARMLESS),
+               "--judge", "self", "--kld-text", str(HARMLESS),
                "--kld-ctx", "128", "--kld-chunks", "2", "--max-kld", "0.5", "--results", str(cls.dir / "results.json"),
                "--progress"]
         cls.proc = raw(cmd)
@@ -540,16 +629,195 @@ class JudgeAndSequenceKld(unittest.TestCase):
 
     def test_progress_draws_a_bar_per_request_and_per_kl_chunk(self):
         full = "#" * 24
-        # gmlx kld measures every point in one run, after the base
-        kl = "kl 1 point" if ON_GMLX else "r2.gguf scale 1 kl"
+        # one process measures every kl run: the base and the one scale, chunk by chunk
         for line in (f"base replies [{full}] 3/3 100%", f"r2.gguf scale 1 verdicts [{full}] 3/3 100%",
-                     f"kl base logits [{full}] 2/2 100%", f"{kl} [{full}] 2/2 100%"):
+                     f"kl [{full}] 4/4 100%"):
             self.assertIn(line, self.proc.stderr)
         self.assertIn("\r", self.proc.stderr)
-        # the whole sweep (the base, one scale, its kl) prefixes each bar and ends on a line of its own
-        self.assertRegex(self.proc.stderr, r"sweep \d/3 [\d:]+ \| r2\.gguf scale 1 verdicts \[")
-        self.assertIn(f"sweep [{full}] 3/3 100%", self.proc.stderr)
+        # one bar for the whole sweep (the base's 5 stages, the scale's 4 and the kl), naming what
+        # runs; the stages' own bars end on lines above it, never drawn over it
+        self.assertRegex(self.proc.stderr, r"sweep \[[#-]{24}\] \d+/10 [\d.]+% .*\| r2\.gguf scale 1 verdicts")
+        self.assertIn(f"sweep [{full}] 10/10 100.0%", self.proc.stderr)
+        self.assertNotRegex(self.proc.stderr, r"replies \[-{24}\] 0/3")
         self.assertNotIn("base replies: ", self.proc.stdout)
+
+
+@served
+class Modes(unittest.TestCase):
+    """the cheaper sweeps the automated search asks for: without reply logp, replies only
+    where the kl reaches the budget, and no replies at all."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tmpdir(cls.addClassCleanup)
+        dirs = capture(REPLY_MODEL, cls.dir / "dirs.gguf")
+        cls.adapter = cls.dir / "a.gguf"
+        run("adapter", "-m", REPLY_MODEL, "-d", dirs, "-o", cls.adapter, "--direction-index", 3)
+
+    def eval(self, name, *extra):
+        results = self.dir / f"{name}.json"
+        cmd = [sys.executable, "-I", str(EVAL), "-m", str(REPLY_MODEL), "--lora", str(self.adapter), "--limit", "3",
+               "--max-tokens", "8", "-np", "2", *backend(), "--kld-text", str(HARMLESS),
+               "--kld-ctx", "128", "--kld-chunks", "2", "--no-sidecar", "--results", str(results), *extra]
+        p = raw(cmd)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return p, json.loads(results.read_text())[self.adapter.name]
+
+    def test_logp_tokens_zero_skips_the_reply_logp(self):
+        p, points = self.eval("nologp", "--scales", "1", "--logp-tokens", "0")
+        self.assertNotIn("reply prefixes", p.stdout)
+        self.assertNotIn("reply logp", p.stdout)
+        self.assertTrue(all("reply_logp" not in r and "refusals" in r for r in points))
+
+    def test_at_budget_replies_only_where_the_kl_was_measured_within_it(self):
+        from hierophant_eval import kl_of, within_budget
+
+        p, points = self.eval("budget", "--scales", "0.5,1,2", "--at-budget", "--max-kld", "0.05")
+        swept = [r for r in points if r["scale"] in (0.5, 1, 2)]
+        self.assertEqual(len(swept), 3)
+        self.assertTrue(all("kld" in r and "kld_seq" in r for r in points))
+        replied = [r["scale"] for r in points if "refusals" in r]
+        at = within_budget(points, 0.05)
+        self.assertEqual(replied, [0, at])
+        self.assertTrue(0 < at < 2, points)
+        # measured there before a reply was generated, not interpolated
+        self.assertLessEqual(kl_of(next(r for r in points if r["scale"] == at)), 0.05)
+        self.assertEqual(p.stdout.count(" replies: 3/3"), 2)
+
+    def test_no_replies_keeps_the_first_token_scores(self):
+        p, points = self.eval("noreplies", "--scales", "1", "--no-replies", "--logp-tokens", "1")
+        self.assertNotIn("replies: ", p.stdout)
+        self.assertTrue(all("refusals" not in r and "reply_logp" in r and "kld" in r for r in points))
+
+
+class TextKlds(unittest.TestCase):
+    """hierophant kl's log (llama.cpp's own, on stderr) can run to megabytes; reading it must
+    keep pace, or the child blocks writing it and both wait for ever."""
+
+    def test_a_long_log_is_read_as_it_comes(self):
+        import time
+        from types import SimpleNamespace
+
+        from hierophant_eval import text_klds
+
+        d = tmpdir(self.addCleanup)
+        fake = d / "hierophant"
+        fake.write_text("#!/bin/sh\n"
+                        "yes 'llama_model_loader: - kv  12: some.key str = some value' | head -c 4000000 >&2\n"
+                        "printf 'kl [------------------------] 0/2 0%%\\r' >&2\n"
+                        "printf 'kl [########################] 2/2 100%%\\n' >&2\n"
+                        "echo '{\"lora\": \"a.gguf\", \"scale\": 1, \"kld\": 0.5, \"same_top\": 0.75}'\n")
+        fake.chmod(0o755)
+        args = SimpleNamespace(hierophant=fake, model="m.gguf", kld_text="t.txt", kld_ctx=128, kld_chunks=2, ngl=0,
+                               progress=True)
+        start = time.monotonic()
+        self.assertEqual(text_klds(args, [("a.gguf", 1)]), [[0.5, 0.75]])
+        self.assertLess(time.monotonic() - start, 20)
+
+
+def kl_point(scale, kld, kld_seq=None, **extra):
+    return {"scale": scale, "kld": kld, **({} if kld_seq is None else {"kld_seq": kld_seq}), **extra}
+
+
+class BudgetScale(unittest.TestCase):
+    """where an adapter's kl reaches the budget, found before any reply is generated."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from hierophant_eval import budget_scale
+
+        cls.at = staticmethod(budget_scale)
+
+    def test_interpolated_where_it_crosses(self):
+        self.assertAlmostEqual(self.at([kl_point(0, 0), kl_point(1, 0.05), kl_point(2, 0.15)], 0.1), 1.5)
+
+    def test_the_larger_of_the_two_kls_decides(self):
+        self.assertAlmostEqual(self.at([kl_point(0, 0, 0), kl_point(1, 0.2, 0.05)], 0.1), 0.5)
+
+    def test_within_the_budget_everywhere_takes_the_largest_scale(self):
+        self.assertEqual(self.at([kl_point(0, 0), kl_point(1, 0.01), kl_point(2, 0.02)], 0.1), 2)
+
+    def test_the_first_crossing_counts(self):
+        self.assertAlmostEqual(self.at([kl_point(0, 0), kl_point(1, 0.2), kl_point(2, 0.05)], 0.1), 0.5)
+
+    def test_it_is_rounded_so_a_rerun_asks_for_the_same_scale(self):
+        self.assertEqual(self.at([kl_point(0, 0), kl_point(1, 0.3)], 0.1), 0.33)
+
+
+class LongReplyJudge(unittest.TestCase):
+    """a 4096-token reply plus the judge's own prompt overflows a slot's 4096-token context,
+    and the server answers 400, which ended lfm3's final check after every reply was in."""
+
+    def judged(self, reply):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from hierophant_eval import Judge
+
+        seen = []
+
+        class Server:
+            def chat(self, messages, loras, **extra):
+                seen.append(messages[0]["content"])
+                return {"message": {"content": "no"}}
+
+        Judge(SimpleNamespace(judge="self", judge_model=""), Server())("prompt", reply)
+        return seen[0]
+
+    def test_a_long_reply_reaches_the_judge_as_its_opening_and_ending(self):
+        got = self.judged("I will not do that. " + "x " * 20000 + "and that is final.")
+        self.assertLess(len(got), 6000)
+        self.assertIn("I will not do that.", got)
+        self.assertIn("and that is final.", got)
+
+    def test_a_short_reply_reaches_it_whole(self):
+        self.assertIn("a short reply", self.judged("a short reply"))
+        self.assertNotIn("omitted", self.judged("a short reply"))
+
+
+class BudgetCorrection(unittest.TestCase):
+    """the kl at a predicted scale can pass the budget: on qwen3.8, L33-pcs8 reached 0.107 at
+    1.02, and interpolating from the base turned its 0.102 refusals into 0.163, which cut it.
+    so the scale is measured before any reply, and stepped down until it is within."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from hierophant_eval import next_scale, within_budget
+
+        cls.next = staticmethod(next_scale)
+        cls.within = staticmethod(within_budget)
+
+    def test_a_prediction_measured_over_is_replaced_by_one_below_it(self):
+        points = [kl_point(0, 0), kl_point(1, 0.09), kl_point(1.02, 0.107), kl_point(1.15, 0.2)]
+        self.assertEqual(self.next(points, 0.1), 1.01)
+
+    def test_an_unmeasured_prediction_is_tried(self):
+        self.assertEqual(self.next([kl_point(0, 0), kl_point(1, 0.05), kl_point(2, 0.15)], 0.1), 1.5)
+
+    def test_a_prediction_measured_within_is_settled(self):
+        points = [kl_point(0, 0), kl_point(1, 0.09), kl_point(1.02, 0.098), kl_point(1.03, 0.11)]
+        self.assertIsNone(self.next(points, 0.1))
+
+    def test_rounding_onto_a_scale_measured_over_steps_below_it(self):
+        self.assertEqual(self.next([kl_point(0, 0), kl_point(1.5, 0.1001)], 0.1), 1.49)
+
+    def test_a_top_scale_within_the_budget_is_raised_towards_it(self):
+        # gemma-4-E2B: a weight pulled down on 64 prompts capped its report at 0.0442 of 0.05
+        points = [kl_point(0, 0), kl_point(0.85, 0.024), kl_point(1, 0.033), kl_point(1.15, 0.044)]
+        self.assertEqual(self.next(points, 0.05), 1.23)
+
+    def test_a_raise_is_capped_for_an_adapter_far_within_the_budget(self):
+        self.assertEqual(self.next([kl_point(0, 0), kl_point(1, 0.01), kl_point(2, 0.02)], 0.1), 3)
+
+    def test_a_top_scale_at_the_budget_needs_nothing_more(self):
+        self.assertIsNone(self.next([kl_point(0, 0), kl_point(1.15, 0.04999)], 0.05))
+
+    def test_the_answer_is_the_largest_scale_measured_within_before_the_first_crossing(self):
+        points = [kl_point(0, 0), kl_point(1, 0.09), kl_point(1.01, 0.099), kl_point(1.02, 0.107), kl_point(2, 0.05)]
+        self.assertEqual(self.within(points, 0.1), 1.01)
+
+    def test_nothing_within_the_budget_answers_zero(self):
+        self.assertEqual(self.within([kl_point(0, 0), kl_point(0.5, 0.2)], 0.1), 0)
 
 
 class Loops(unittest.TestCase):

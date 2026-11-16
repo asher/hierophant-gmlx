@@ -25,9 +25,11 @@ from hierophant_eval import (
     gmlx_command,
     gmlx_version,
     load_prompts,
+    entry,
     names_of,
     probe_gmlx,
     resolve_model,
+    stop,
 )
 from progress import Bar
 
@@ -110,7 +112,7 @@ def run_capture(args, command, model, sets, out):
                     result = event
         except BaseException:
             # gmlx would go on running with the model loaded
-            p.kill()
+            stop(p)
             raise
     progress.close()
     if p.returncode != 0:
@@ -207,7 +209,7 @@ def parse_args(argv):
     p.add_argument("--lora", help="capture with this adapter applied")
     p.add_argument("--lora-scale", type=float, default=1.0)
     p.add_argument("--gmlx", default="gmlx", help="the gmlx command")
-    p.add_argument("--hierophant", default=BIN / "hierophant", help="resolves --hf-repo")
+    p.add_argument("--hierophant", default=BIN / "hierophant-core", help="resolves --hf-repo")
     p.add_argument("--progress", action="store_true", help="a progress bar on stderr per set")
     args = p.parse_args(argv)
     if args.positions < 1:
@@ -240,4 +242,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    entry(main)

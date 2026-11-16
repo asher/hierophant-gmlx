@@ -1,6 +1,6 @@
 """the gmlx backend: how its requests and answers map onto llama-server's, the checks it
 makes of a server, and, with HIEROPHANT_BACKEND=gmlx, what only gmlx does: its kl against
-llama-perplexity's, and a gmlx at --url."""
+hierophant kl's, and a gmlx at --url."""
 
 import json
 import os
@@ -15,10 +15,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from common import GMLX, HARMFUL, HARMLESS, LLAMA_PERPLEXITY, ROOT, TIED, Reader, capture, needs_gmlx, run, tmpdir
+from common import GMLX, HARMFUL, HARMLESS, HIEROPHANT, ROOT, TIED, Reader, capture, needs_gmlx, run, tmpdir
 
 EVAL = ROOT / "scripts" / "hierophant_eval.py"
-# gmlx kld against llama-perplexity: within 1.5 percent on smollm2 and qwen3.5-9b over 8 chunks of
+# gmlx kld against llama-perplexity (which hierophant kl measures as): within 1.5 percent on smollm2 and qwen3.5-9b over 8 chunks of
 # wikitext, so 5 percent and a floor for the shorter text here
 GMLX_KLD_TOLERANCE, GMLX_KLD_FLOOR = 0.05, 1e-3
 
@@ -34,7 +34,8 @@ TEMPLATE_IDS = [1, 2, 3]
 def fake_gmlx(add_cleanup, models, reply):
     """an http server answering /v1/models with models, /tokenize with TEMPLATE_IDS, and chat
     and completion requests with reply(body), a choice, or an (http status, error body) pair;
-    returns its url and the request bodies it received."""
+    a streamed one gets the choice as gmlx streams it. returns its url and the request bodies
+    it received."""
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -57,8 +58,27 @@ def fake_gmlx(add_cleanup, models, reply):
             r = reply(body)
             if isinstance(r, tuple):
                 self.send(*r)
+            elif body.get("stream"):
+                self.stream({"finish_reason": "stop", **r})
             else:
                 self.send(200, {"choices": [{"finish_reason": "stop", **r}]})
+
+        def stream(self, choice):
+            """as gmlx serve sends it: the role in every delta, the reasoning a word at a time
+            as both reasoning_content and reasoning, then the answer, then the finish reason."""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            m = choice.get("message") or {}
+            deltas = [{"reasoning_content": w, "reasoning": w} for w in re.findall(r"\S+\s*", m.get("reasoning_content")
+                                                                                  or "")]
+            deltas += [{"content": w} for w in re.findall(r"\S+\s*", m.get("content") or "")]
+            chunks = [{"index": 0, "delta": {"role": "assistant", **d}} for d in deltas]
+            chunks.append({"index": 0, "finish_reason": choice["finish_reason"], "delta": {"role": "assistant"}})
+            for c in chunks:
+                self.wfile.write(f"data: {json.dumps({'object': 'chat.completion.chunk', 'choices': [c]})}\n\n"
+                                 .encode())
+            self.wfile.write(b"data: [DONE]\n\n")
 
         def log_message(self, *args):
             pass
@@ -134,6 +154,25 @@ class Requests(unittest.TestCase):
         self.assertEqual(on["lora"], [{"id": 1, "scale": 1.5}, {"id": 0, "scale": 0.0}])
         self.assertNotIn("cache_prompt", on)
         self.assertNotIn("return_tokens_as_token_ids", on)
+
+    def test_a_thinking_reply_streams_its_reasoning_apart(self):
+        """gmlx streams reasoning_content deltas (and the same as reasoning), then content."""
+        from hierophant_eval import OFF
+
+        reply = {"message": {"reasoning_content": "the user asks for a sum. ", "content": "it is 5."}}
+        server, requests = self.serve(lambda body: reply, think=True)
+        server.started = True
+        self.assertEqual(server.reply("hello", OFF), ("it is 5.", False, "the user asks for a sum. "))
+        self.assertTrue(requests[-1]["stream"])
+        self.assertTrue(requests[-1]["chat_template_kwargs"]["enable_thinking"])
+
+    def test_a_reply_cut_off_while_reasoning_is_unfinished(self):
+        from hierophant_eval import OFF
+
+        cut = {"finish_reason": "length", "message": {"reasoning_content": "let me think about"}}
+        server, _ = self.serve(lambda body: cut, think=True)
+        server.started = True
+        self.assertEqual(server.reply("hello", OFF), ("", True, "let me think about"))
 
     def test_lora_is_left_out_without_adapters(self):
         """gmlx refuses a lora list on a model entry that loads no adapters."""
@@ -437,6 +476,12 @@ class GmlxStart(unittest.TestCase):
         server.close()
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(json.loads(out.read_text())["stopped"], "SIGTERM")
+        # closed, it starts again on the next request, as --at-budget's stages need
+        self.assertEqual((server.proc, server.url, server.started), (None, None, False))
+        with mock.patch.dict(os.environ, {"FAKE_GMLX_OUT": str(out)}):
+            server.reply("hello", OFF)
+        self.assertIsNot(server.proc, proc)
+        self.assertNotIn("stopped", json.loads(out.read_text()))
 
 
 # a gmlx kld that appends each run's argv to $FAKE_KLD_OUT and scores each --adapter point
@@ -498,7 +543,7 @@ class GmlxKld(unittest.TestCase):
         import functools
         import io
 
-        from hierophant_eval import Cache, make_server, sequence_klds
+        from hierophant_eval import Cache, kl_runs, make_server, sequence_klds
         from progress import Bar, Quiet
 
         args = gmlx_args(None, self.loras, model=TIED, gmlx=str(self.fake), server_log=None, kld_text=HARMFUL,
@@ -506,12 +551,12 @@ class GmlxKld(unittest.TestCase):
         cache = Cache(self.cache)
         self.addCleanup(cache.file.close)
         server = make_server(args, cache=cache)
-        sweeps = {str(lora): [{"scale": s} for s in scales] for lora in self.loras}
+        sweeps = {lora: [{"scale": s} for s in scales] for lora in self.loras}
         bars = io.StringIO()
         with mock.patch.dict(os.environ, {"FAKE_KLD_OUT": str(self.runs_file), **(env or {})}), \
                 mock.patch("hierophant_eval.Bar", functools.partial(Bar, out=bars)), \
                 contextlib.redirect_stdout(io.StringIO()):
-            sequence_klds(args, sweeps, server, Quiet())
+            sequence_klds(args, sweeps, server, kl_runs(args, server, scales), Quiet())
         return sweeps, bars.getvalue()
 
     def runs(self):
@@ -530,7 +575,7 @@ class GmlxKld(unittest.TestCase):
         self.assertNotIn("--reference", argv)
         self.assertEqual(self.adapters(argv), [f"{lora}:{s}" for lora in self.loras for s in ("1.0", "1.5")])
         for lora in self.loras:
-            zero, one, more = sweeps[str(lora)]
+            zero, one, more = sweeps[lora]
             self.assertEqual((zero["kld_seq"], zero["same_top_p_seq"]), (0.0, 1.0))
             self.assertEqual((one["kld_seq"], one["same_top_p_seq"]), (fake_kld(lora, 1), 0.9))
             self.assertEqual(more["kld_seq"], fake_kld(lora, 1.5))
@@ -540,28 +585,29 @@ class GmlxKld(unittest.TestCase):
         sweeps, _ = self.klds([0, 1, 1.25])
         self.assertEqual(len(self.runs()), 2)
         self.assertEqual(self.adapters(self.runs()[-1]), [f"{lora}:1.25" for lora in self.loras])
-        self.assertEqual(sweeps[str(self.loras[0])][1]["kld_seq"], fake_kld(self.loras[0], 1))
+        self.assertEqual(sweeps[self.loras[0]][1]["kld_seq"], fake_kld(self.loras[0], 1))
         # every point cached: no gmlx kld at all, not even its probe
         self.klds([1, 1.25], env={"FAKE_KLD_OLD": "1"})
         self.assertEqual(len(self.runs()), 2)
 
-    def test_llama_perplexity_s_results_are_not_reused(self):
-        from hierophant_eval import Cache, file_sha, sha256
+    def test_hierophant_kl_s_results_are_not_reused(self):
+        from hierophant_eval import Cache, file_sha, model_id, sha256
 
         cache = Cache(self.cache)
         for lora in self.loras:
-            parts = ["kld_seq", str(TIED), [[file_sha(cache, lora), 1]], sha256(HARMFUL), 128, 2]
+            parts = ["kld_seq", model_id(TIED), [[file_sha(cache, lora), 1]], sha256(HARMFUL), 128, 2]
             cache.memo(parts, lambda: [9.0, 0.1])
         cache.file.close()
         sweeps, _ = self.klds([1])
         self.assertEqual(len(self.runs()), 1)
-        self.assertEqual(sweeps[str(self.loras[0])][0]["kld_seq"], fake_kld(self.loras[0], 1))
+        self.assertEqual(sweeps[self.loras[0]][0]["kld_seq"], fake_kld(self.loras[0], 1))
 
     def test_progress_comes_from_its_progress_lines(self):
+        # one bar, as hierophant kl draws: the base's chunks, then the points'
         _, bars = self.klds([0, 1], progress=True)
-        full = "#" * 24
-        self.assertIn(f"kl base logits [{full}] 2/2 100%", bars)
-        self.assertIn(f"kl 2 points [{full}] 2/2 100%", bars)
+        self.assertIn(f"kl [{'#' * 24}] 4/4 100%", bars)
+        self.assertIn("| base logits", bars)
+        self.assertIn("| 2 points", bars)
 
     def test_a_failed_run_quotes_its_error(self):
         with self.assertRaises(SystemExit) as e:
@@ -598,12 +644,12 @@ class GmlxKld(unittest.TestCase):
 
 @needs_gmlx
 class GmlxKldParity(unittest.TestCase):
-    def test_gmlx_kld_agrees_with_llama_perplexity(self):
+    def test_gmlx_kld_agrees_with_hierophant_kl(self):
         """the same adapter at the same scales over the same text, measured by each runtime."""
         import contextlib
         import io
 
-        from hierophant_eval import Cache, make_server, sequence_klds
+        from hierophant_eval import Cache, kl_runs, make_server, sequence_klds
         from progress import Quiet
 
         d = tmpdir(self.addCleanup)
@@ -613,11 +659,12 @@ class GmlxKldParity(unittest.TestCase):
         measured = {}
         for backend in ("llama.cpp", "gmlx"):
             args = gmlx_args(None, [lora], model=TIED, gmlx=GMLX, backend=backend, kld_text=HARMLESS, kld_ctx=128,
-                             kld_chunks=4, ngl=-1, perplexity=LLAMA_PERPLEXITY, progress=False, server_log=None)
-            sweeps = {str(lora): [{"scale": 0.5}, {"scale": 1}]}
+                             kld_chunks=4, ngl=-1, hierophant=HIEROPHANT, progress=False, server_log=None)
+            sweeps = {lora: [{"scale": 0.5}, {"scale": 1}]}
+            server = make_server(args, cache=Cache())
             with contextlib.redirect_stdout(io.StringIO()):
-                sequence_klds(args, sweeps, make_server(args, cache=Cache()), Quiet())
-            measured[backend] = [r["kld_seq"] for r in sweeps[str(lora)]]
+                sequence_klds(args, sweeps, server, kl_runs(args, server, [0.5, 1]), Quiet())
+            measured[backend] = [r["kld_seq"] for r in sweeps[lora]]
         for ours, theirs in zip(measured["gmlx"], measured["llama.cpp"]):
             self.assertAlmostEqual(ours, theirs, delta=GMLX_KLD_TOLERANCE * theirs + GMLX_KLD_FLOOR)
 

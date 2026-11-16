@@ -14,12 +14,23 @@ import json
 import math
 import random
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gguf_lite import Reader
-from hierophant_eval import OFF, Judge, add_server_args, load_prompts, make_server, resolve_model, saved, score
+from hierophant_eval import (
+    MAX_KLD,
+    OFF,
+    Judge,
+    add_server_args,
+    entry,
+    load_prompts,
+    make_server,
+    request_pool,
+    resolve_model,
+    saved,
+    score,
+)
 
 # groups weighted flat, as one layer-free weight: the embedding.
 FLAT = ("embd", "token_embd")
@@ -235,7 +246,7 @@ def parse_args(argv):
     p.add_argument("--startup", type=int, default=20, help="random trials before refining around the best")
     p.add_argument("--objective", choices=("refusals", "logp"), default="refusals",
                    help="rank by the refusal rate, or by reply_logp, which moves smoothly and so is less noisy")
-    p.add_argument("--max-kld", type=float, default=0.05, help="kl budget; the best trial stays within it")
+    p.add_argument("--max-kld", type=float, default=MAX_KLD, help="kl budget; the best trial stays within it")
     p.add_argument("--position", default=",".join(map(str, POSITION)),
                    help="range of the peak position, as fractions of the last layer")
     p.add_argument("--max-weight", default=",".join(map(str, MAX_WEIGHT)), help="range of the peak weight")
@@ -279,7 +290,7 @@ def main(argv):
     server = make_server(args)
     s = Search(args, server, parts)
     try:
-        with ThreadPoolExecutor(args.parallel) as pool:
+        with request_pool(args.parallel) as pool:
             judge = Judge(args, server)
             base = s.run(pool, judge, prompts)
             if args.rescore:
@@ -293,4 +304,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    entry(main)

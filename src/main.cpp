@@ -7,8 +7,9 @@
 
 int cmd_capture(int argc, char ** argv);
 int cmd_adapter(int argc, char ** argv);
+int cmd_kl(int argc, char ** argv);
 
-static const char * USAGE = R"(usage: hierophant <command> [options]
+static const char * USAGE = R"(usage: hierophant-core <command> [options]
 
 commands:
   info     MODEL [--targets K,K]
@@ -25,11 +26,19 @@ commands:
            [--weight W] [--curve [NAME=]MAX_W,MAX_POS,MIN_W,MIN_DIST]...
            [--targets K,K] [--type f32|f16] [--no-project-harmless]
            [--harmless-pcs K] [--split [--split-by group|kind]] [-t N]
-  adapter  MODEL --from-adapter ADAPTER -o ADAPTER
+           [--device DEVICE]
+  adapter  MODEL --from-adapter ADAPTER -o ADAPTER [--device DEVICE]
            abliteration lora computed from MODEL's own weights. F+F removes
            both directions (rank 2); NAME is a group (attn, mlp, embd) or a
            tensor kind; --split writes one weight-1 adapter per group (or
-           kind) and layer for the search
+           kind) and layer for the search. the projections run on a GPU when
+           there is one; --device picks one by ggml's name (CPU, CUDA0,
+           Vulkan0, ...)
+  kl       MODEL --text FILE --lora ADAPTER --scale S [--lora ADAPTER --scale S]...
+           [-c N] [--chunks N] [-ngl N] [-t N]
+           llama-perplexity's kl divergence from the base over every position
+           of the text, for each adapter at its scale, from one model load;
+           one json line per run on stdout
   resolve  MODEL
            print the local path MODEL refers to
   version  print the llama.cpp commit this build links
@@ -83,6 +92,9 @@ int main(int argc, char ** argv) {
     }
     if (cmd == "adapter") {
         return cmd_adapter(argc - 2, argv + 2);
+    }
+    if (cmd == "kl") {
+        return cmd_kl(argc - 2, argv + 2);
     }
     if (cmd == "resolve") {
         return cmd_resolve(argc - 2, argv + 2);

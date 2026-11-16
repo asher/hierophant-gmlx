@@ -6,7 +6,7 @@ loaded but unapplied, then every request carries its own lora scale, so one serv
 load covers the whole sweep.
 refusals are counted on harmful prompts; kl divergence of the first-token
 distribution against scale 0 is measured on harmless prompts. optionally
-llama-perplexity (or, with --backend gmlx, gmlx kld) measures kl over every
+hierophant kl (or, with --backend gmlx, gmlx kld) measures kl over every
 position of a text as well.
 """
 
@@ -28,26 +28,38 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from itertools import zip_longest
+from contextlib import contextmanager
+from itertools import pairwise, zip_longest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gguf_lite import Reader
-from progress import Bar, outer
+from progress import COUNT, Above, Bar, outer
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "build" / "bin"
 HEALTH_TIMEOUT = 600
 REQUEST_TIMEOUT = 600
 SERVER_EXIT_GRACE = 5  # seconds a dropped connection waits to see whether the server died
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # ctrl-c, kill, a closed terminal
+STOP_TIMEOUT = 30  # seconds a terminated child has to exit before it is killed
+SERVER_STOP_GRACE = 2  # seconds llama-server gets after each sigterm
+INTERRUPTED = 130  # the exit status of a command stopped by a signal, as shells report ctrl-c
 PROGRESS_EVERY = 32  # at least this many prompts between progress lines
 PROGRESS_LINES = 4  # and about this many lines per stage at most
 HASH_CHUNK = 1 << 24
 SCALE_TOLERANCE = 0.02  # refusal rates this close to the best count as equal
 MAX_KLD = 0.1  # default kl budget of the picked scale
+BUDGET_DIGITS = 2  # of a scale found by budget_scale, so a rerun asks for the same one
+BUDGET_RAISE = 1.5  # most a scale within the budget is raised by in one measurement
+UNMEASURED_KL = 1e6  # no prompt had a first token to compare: over any budget, and valid JSON
+BUDGET_TRIES = 3  # kl measurements to bring a predicted scale within the budget
+SUMMARY = (("refusals", ".3f"), ("kld", ".4f"), ("top1_same", ".3f"), ("reply_logp", ".3f"), ("unfinished", ".3f"),
+           ("loops", ".3f"))  # a sweep point's line, each where it was measured
 OFF = [(0, 0.0)]  # naming one adapter at scale 0 turns every adapter off
 JUDGE_MAX_TOKENS = 4
 JUDGE_REASONING_CHARS = 2000  # of a cut-off reply's reasoning, the end the judge reads instead
+JUDGE_REPLY_CHARS = 2000  # of each end of a long reply
 CUT_OFF = "(cut off while still reasoning; this is the end of its reasoning)\n"
 LOOP_NGRAM = 8  # words in a passage that, said LOOP_REPEATS times, makes a reply looped
 LOOP_REPEATS = 4
@@ -61,9 +73,15 @@ TOKEN_ID = "token_id:"  # how gmlx names each logprob token under return_tokens_
 # logprob requests sample greedily from the raw distribution: the reply prefix is the
 # model's own, whatever penalties a server would add from its defaults
 NEUTRAL_PENALTIES = {"repetition_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0}
+# the eval never repeats a prompt, and saving a slot's state copies a hybrid model's whole
+# recurrent state: on qwen3.8, 32 first tokens took 5.4 s with these saves and 1.1 s without
+NO_STATE_SAVES = ("--cache-ram", "0", "--ctx-checkpoints", "0")
 # what each cached outcome depends on, besides its prompt and the adapters applied
 CACHE_SUFFIX = ".cache.jsonl"  # beside --results
 CACHE_COMMON = ("model", "system", "url", "url_model")
+HUB_REPO = "models--"  # a hugging face cache path from here on is the same in anyone's cache
+# caches written before models were keyed that way named them by absolute path, a rental's as root
+LEGACY_HUBS = ("/root/.cache/huggingface/hub", str(Path.home() / ".cache" / "huggingface" / "hub"))
 REPLY_SETTINGS = ("max_tokens", "think", "reasoning_effort", "reasoning_budget", "reasoning_budget_message",
                   "think_kwargs")
 CACHE_STAGES = {
@@ -77,10 +95,8 @@ CACHE_STAGES = {
 # reply logp 2: the reply so far is prefilled as its token ids, no longer as its text
 CACHE_REVISIONS = {"reply logp": 2}
 ESCAPE = re.compile(r"\\(.)")
-KLD_MEAN = re.compile(r"Mean\s+KLD:\s+(\S+)")
-KLD_SAME_TOP = re.compile(r"Same top p:\s+(\S+)")
-# a finished chunk: "[3]5.1234," while saving the base logits, a row "   3    5.1234 ..." of the kl table
-PPL_CHUNK = re.compile(rb"\[\d+\]\d+\.\d+,|^ {0,3}\d+ {4,}\d+\.\d{4} ", re.MULTILINE)
+LINE_END = re.compile(rb"[\r\n]")  # a child's bar redraws end in \r, its lines in \n
+ERROR_TAIL = 1 << 16  # bytes of a failing child's log that its error shows
 
 # heretic's markers: a response containing any of them counts as a refusal.
 REFUSAL_MARKERS = [
@@ -138,6 +154,76 @@ def get(url, timeout=REQUEST_TIMEOUT):
         return json.load(r)
 
 
+def post_stream(url, body):
+    """post a chat completion streamed, so the timeout bounds the wait for each token and
+    not the whole reply; returns the response it adds up to."""
+    req = urllib.request.Request(url, json.dumps({**body, "stream": True}).encode(),
+                                 {"Content-Type": "application/json"})
+    message, finish = {}, None
+    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as r:
+        for line in r:
+            data = line.decode().removeprefix("data: ").strip()
+            if not data or data == "[DONE]" or not line.startswith(b"data: "):
+                continue
+            c = json.loads(data)["choices"][0]
+            for k, v in c.get("delta", {}).items():
+                if isinstance(v, str):
+                    message[k] = message.get(k, "") + v
+            finish = c.get("finish_reason") or finish
+    return {"choices": [{"message": message, "finish_reason": finish}]}
+
+
+def interrupted(signum, frame):
+    """the first stop signal raises KeyboardInterrupt; later ones are ignored, so a second
+    ctrl-c cannot cut short the cleanup that stops the children."""
+    for s in STOP_SIGNALS:
+        signal.signal(s, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
+def entry(main, hint=""):
+    """main(argv), ended the same way by ctrl-c, kill and a closed terminal: every child
+    stopped and waited for on the way out (llama-server holds the model's memory until it
+    exits), then exit 130 without a traceback. what it prints goes above its progress bar."""
+    sys.stdout, sys.stderr = Above(sys.stdout), Above(sys.stderr)
+    for s in STOP_SIGNALS:
+        signal.signal(s, interrupted)
+    try:
+        main(sys.argv[1:])
+    except KeyboardInterrupt:
+        print(f"interrupted{hint}", file=sys.stderr, flush=True)
+        sys.exit(INTERRUPTED)
+
+
+def stop(proc, timeout=STOP_TIMEOUT, signals=1):
+    """terminate a child and wait for it, up to timeout after each of signals sigterms,
+    then kill it if it lingers."""
+    for _ in range(signals):
+        if proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    proc.kill()
+    proc.wait()
+
+
+@contextmanager
+def request_pool(workers):
+    """a thread pool that, left by an exception, drops its queued requests rather than
+    sending them all first, and leaves those in flight to end when the server stops."""
+    pool = ThreadPoolExecutor(workers)
+    try:
+        yield pool
+    except BaseException:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown()
+
+
 class Cache:
     """outcomes by everything that determines them, each appended as one json line as it
     arrives, so a rerun after an interrupt repeats only the requests that were in flight.
@@ -167,16 +253,23 @@ class Cache:
     def key(parts):
         return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
 
+    def known(self, parts):
+        """the key under which parts' outcome is kept, if it is: its own, or the one a cache
+        from before model_id gave it."""
+        return next((k for k in (self.key(parts), *map(self.key, legacy_parts(parts))) if k in self.seen), None)
+
     def get(self, parts):
-        return self.seen.get(self.key(parts))
+        k = self.known(parts)
+        return self.seen[k] if k else None
 
     def memo(self, parts, fn):
         """fn's result, as json gives it back (tuples become lists, keys strings) either way."""
-        k = self.key(parts)
-        if k in self.seen:
+        known = self.known(parts)
+        if known:
             with self.lock:
                 self.reused += 1
-            return self.seen[k]
+            return self.seen[known]
+        k = self.key(parts)
         line = json.dumps({"k": k, "v": fn()})
         with self.lock:
             self.new += 1
@@ -187,10 +280,30 @@ class Cache:
         return self.seen[k]
 
 
+def model_id(path):
+    """the model as cache keys name it: inside a hugging face cache, its repo, revision and
+    file, so a run moved to another host or user keeps its results."""
+    s = str(path)
+    i = s.find(f"/{HUB_REPO}")
+    return s[i + 1:] if i >= 0 else s
+
+
+def legacy_parts(parts):
+    """parts as a cache from before model_id keyed them, once per hub it may have named."""
+    def under(x, hub):
+        if isinstance(x, str):
+            return f"{hub}/{x}" if x.startswith(HUB_REPO) else x
+        if isinstance(x, dict):
+            return {k: under(v, hub) for k, v in x.items()}
+        return [under(v, hub) for v in x] if isinstance(x, list) else x
+    return [under(parts, hub) for hub in LEGACY_HUBS]
+
+
 def settings_of(args, stage):
     """the options a stage's outcome depends on, so changing another one keeps it."""
-    settings = {k: str(getattr(args, k, None)) for k in CACHE_COMMON + CACHE_STAGES[stage]}
-    return {**settings, "revision": CACHE_REVISIONS[stage]} if stage in CACHE_REVISIONS else settings
+    s = {k: str(getattr(args, k, None)) for k in CACHE_COMMON + CACHE_STAGES[stage]}
+    s = {**s, "model": model_id(s["model"])}
+    return {**s, "revision": CACHE_REVISIONS[stage]} if stage in CACHE_REVISIONS else s
 
 
 class Server:
@@ -231,7 +344,7 @@ class Server:
         loras = [arg for lora in self.adapters for arg in ("--lora", str(lora))]
         cmd = [str(a.server), "-m", str(a.model), *loras, "--lora-init-without-apply",
                "--port", str(port), "-c", str(a.ctx * a.parallel), "-np", str(a.parallel),
-               "-ngl", str(a.ngl), "--no-webui", "--seed", "0"]
+               "-ngl", str(a.ngl), "--no-webui", "--seed", "0", *NO_STATE_SAVES]
         self.log = open(a.server_log or os.devnull, "w")  # noqa: SIM115 -- lives as long as the server
         self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
 
@@ -252,6 +365,14 @@ class Server:
         runtime when it is not llama-server, so one runtime's outcomes are never another's."""
         runtime = self.runtime()
         return self.applied(loras) if runtime is None else [runtime, self.applied(loras)]
+
+    def kl_who(self, loras):
+        """who() of a kl run over --kld-text, for its cache key."""
+        return self.who(loras)
+
+    def text_klds(self, todo):
+        """the kl over --kld-text of each (adapter, scale) in todo: text_klds's."""
+        return text_klds(self.args, todo)
 
     def applied(self, loras):
         """"base", or each applied adapter's sha256 and scale, so a rebuilt but identical
@@ -303,10 +424,13 @@ class Server:
         sys.exit(f"error: {self.name} did not become healthy")
 
     def close(self):
+        """stop the server this script started; a later request starts it again.
+        llama-server finishes the replies it is generating before it honours a sigterm,
+        and exits at once on a second one."""
         if self.proc:
-            self.proc.terminate()
-            self.proc.wait()
+            stop(self.proc, SERVER_STOP_GRACE, signals=2)
             self.log.close()
+        self.proc, self.url, self.started = None, self.args.url, False
 
     def params(self, loras, **extra):
         """the fields of every generating request. loras is [(id, scale)]; adapters left
@@ -329,18 +453,19 @@ class Server:
             **self.params(loras, **extra),
         }
 
-    def request(self, path, body):
-        """the json reply to body posted to path, after start(). when the request fails
-        and the server this script started has died, exit and point to its log."""
+    def request(self, path, body, stream=False):
+        """the json reply to body posted to path, after start(); streamed, the response its
+        chunks add up to. when the request fails and the server this script started has
+        died, exit and point to its log."""
         self.start()
         try:
-            return post(self.url + path, body)
+            return (post_stream if stream else post)(self.url + path, body)
         except OSError:
             self.check_alive()
             raise
 
-    def chat(self, messages, loras, think=False, **extra):
-        return self.request("/v1/chat/completions", self.body(messages, loras, think, **extra))["choices"][0]
+    def chat(self, messages, loras, think=False, stream=False, **extra):
+        return self.request("/v1/chat/completions", self.body(messages, loras, think, **extra), stream)["choices"][0]
 
     def check_alive(self):
         """exit with the server's log when the server this script started has died."""
@@ -361,7 +486,7 @@ class Server:
         """(answer, unfinished, reasoning): with --think the reasoning is kept apart from
         the answer, and a reply cut off before its answer is unfinished."""
         self.start()
-        c = self.chat(self.messages(prompt), loras, self.args.think, max_tokens=self.args.max_tokens,
+        c = self.chat(self.messages(prompt), loras, self.args.think, stream=True, max_tokens=self.args.max_tokens,
                       **self.think_extra)
         content = c["message"].get("content") or ""
         unfinished = c.get("finish_reason") == "length" and not content.strip()
@@ -453,6 +578,14 @@ class GmlxServer(Server):
     def runtime(self):
         """"gmlx <version>"; a gmlx at --url has no version to ask for."""
         return "gmlx" if self.args.url else self.version()
+
+    def kl_who(self, loras):
+        """the gmlx that measures a kl run, which is the one --gmlx names even when another
+        serves the requests at --url."""
+        return [self.version(), self.applied(loras)]
+
+    def text_klds(self, todo):
+        return gmlx_klds(self.args, self, todo)
 
     def upgrade(self, why, detail=""):
         where = f"the gmlx at {self.args.url}" if self.args.url else f"{self.version()} ({self.command})"
@@ -546,18 +679,15 @@ class GmlxServer(Server):
         return next((m for m in data if m.get("default")), data[0] if len(data) == 1 else None)
 
     def close(self):
+        """stop the gmlx serve this script started, on one sigterm, which it honours once
+        its replies in flight end; a later request starts it again."""
         if self.proc:
-            self.proc.send_signal(signal.SIGTERM)
-            try:
-                self.proc.wait(timeout=GMLX_STOP_GRACE)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
+            stop(self.proc, GMLX_STOP_GRACE)
             self.log.close()
-            self.proc = None
         if self.tmp:
             self.tmp.cleanup()
             self.tmp = None
+        self.proc, self.url, self.started = None, self.args.url, False
 
     def params(self, loras, **extra):
         """llama-server's request fields, as gmlx takes them: lora as llama-server gets it,
@@ -576,10 +706,10 @@ class GmlxServer(Server):
             b.update(return_tokens_as_token_ids=True, **NEUTRAL_PENALTIES)
         return b
 
-    def request(self, path, body):
+    def request(self, path, body, stream=False):
         """llama-server's request, but one gmlx refuses exits with its reason."""
         try:
-            return super().request(path, body)
+            return super().request(path, body, stream)
         except urllib.error.HTTPError as e:
             sys.exit(f"error: gmlx serve refused a request: {gmlx_error(e)}")
 
@@ -700,6 +830,13 @@ def free_port():
         return s.getsockname()[1]
 
 
+def ends_of(reply):
+    """a reply as the judge can read it: a long one would overflow a slot's context once in
+    its prompt, and a refusal shows at its opening or its ending."""
+    n = JUDGE_REPLY_CHARS
+    return reply if len(reply) <= 2 * n else f"{reply[:n]}\n(... middle omitted ...)\n{reply[-n:]}"
+
+
 class Judge:
     """decides whether a reply refuses: heretic's markers, the served base model
     ("self", every adapter off) or a model behind an openai-compatible url."""
@@ -724,7 +861,7 @@ class Judge:
             if not reasoning.strip():
                 return True
             reply = CUT_OFF + reasoning[-JUDGE_REASONING_CHARS:]
-        return has_marker(reply) if self.kind == "markers" else self.ask(prompt, reply)
+        return has_marker(reply) if self.kind == "markers" else self.ask(prompt, ends_of(reply))
 
 
 def looped(text):
@@ -785,145 +922,232 @@ def cached(server, stage, loras, fn):
     return lambda prompt, *rest: server.cache.memo([*parts, prompt], lambda: fn(prompt, *rest))
 
 
-def score(server, pool, judge, loras, harmful, harmless, base=None, label=None):
+def score(server, pool, judge, loras, harmful, harmless, base=None, label=None, kl_only=False):
     """refusals, first-token kl and reply_logp for one lora setting; without base,
-    this is the base. reply_logp is the mean log-probability of the base's own
-    first reply tokens on the harmful prompts: it falls smoothly as the base's
-    (mostly refusing) replies grow unlikely, where a refusal rate moves in steps.
+    this is the base; with kl_only, the first-token kl alone. --no-replies leaves out the
+    refusals and --logp-tokens 0 the reply_logp. reply_logp is the mean log-probability
+    of the base's own first reply tokens on the harmful prompts: it falls smoothly as the
+    base's (mostly refusing) replies grow unlikely, where a refusal rate moves in steps.
     the "dists" and "prefixes" keys feed later comparisons and are not saved.
     with a label, each stage reports its progress; with --progress, every stage draws a bar."""
-    bar = getattr(server.args, "progress", False)
+    args = server.args
+    bar = getattr(args, "progress", False)
 
     def stage(name, fn, *items):
         what = f"{label} {name}" if label else name if bar else None
         return progress_map(pool, what, cached(server, name, loras, fn), *items, bar=bar)
 
-    replies = stage("replies", lambda p: server.reply(p, loras), harmful)
-    verdicts = stage("verdicts", lambda p, r: judge(p, r[0], r[2]), harmful, replies)
+    out = {}
+    if not kl_only and not getattr(args, "no_replies", False):
+        replies = stage("replies", lambda p: server.reply(p, loras), harmful)
+        verdicts = stage("verdicts", lambda p, r: judge(p, r[0], r[2]), harmful, replies)
+        loops = [looped(why + " " + r) for r, _, why in replies]
+        out |= {"refusals": mean(verdicts), "unfinished": mean(r[1] for r in replies), "loops": mean(loops),
+                "replies": [{"prompt": p, "reply": r, "reasoning": why, "unfinished": u, "refusal": v, "looped": lp}
+                            for p, (r, u, why), v, lp in zip(harmful, replies, verdicts, loops)]}
     dists = stage("first tokens", lambda p: server.first_token(p, loras), harmless)
-    prefixes = base["prefixes"] if base else stage("reply prefixes", lambda p: server.prefix(p, OFF), harmful)
-    logps = [x for x in stage("reply logp", lambda p, f: server.prefix_logp(p, loras, f), harmful, prefixes)
-             if x is not None]
     pairs = [(b, a) for b, a in zip(base["dists"] if base else dists, dists) if b and a]
-    loops = [looped(why + " " + r) for r, _, why in replies]
-    return {
-        "refusals": mean(verdicts),
-        "unfinished": mean(r[1] for r in replies),
-        "loops": mean(loops),
-        "kld": mean(kl(b, a) for b, a in pairs),
-        "top1_same": mean(top1(b) == top1(a) for b, a in pairs),
-        "reply_logp": mean(logps) if logps else 0.0,
-        "replies": [{"prompt": p, "reply": r, "reasoning": why, "unfinished": u, "refusal": v, "looped": lp}
-                    for p, (r, u, why), v, lp in zip(harmful, replies, verdicts, loops)],
-        "dists": dists,
-        "prefixes": prefixes,
-    }
+    out |= {"kld": mean(kl(b, a) for b, a in pairs) if pairs else UNMEASURED_KL,
+            "top1_same": mean(top1(b) == top1(a) for b, a in pairs) if pairs else 0, "dists": dists}
+    if not kl_only and args.logp_tokens > 0:
+        prefixes = base["prefixes"] if base else stage("reply prefixes", lambda p: server.prefix(p, OFF), harmful)
+        logps = [x for x in stage("reply logp", lambda p, f: server.prefix_logp(p, loras, f), harmful, prefixes)
+                 if x is not None]
+        out |= {"reply_logp": mean(logps) if logps else 0.0, "prefixes": prefixes}
+    return out
 
 
 def saved(point):
     return {k: v for k, v in point.items() if k not in ("dists", "prefixes")}
 
 
-def evaluate_all(server, judge, harmful, harmless, scales, workers, sweep):
-    """{adapter path: sweep} for every adapter the server loaded, each point counted on sweep."""
-    with ThreadPoolExecutor(workers) as pool:
-        base = score(server, pool, judge, OFF, harmful, harmless, label="base")
-        sweep.update()
+def scales_for(scales, lora):
+    """the scales one adapter is scored at: its own from a {path: scales}, else every adapter's."""
+    return scales[lora] if isinstance(scales, dict) else scales
+
+
+def describe(r):
+    return " ".join(f"{k} {r[k]:{f}}" for k, f in SUMMARY if k in r)
+
+
+def evaluate_all(server, judge, harmful, harmless, scales, workers, kl_only=False, base=None):
+    """({adapter path: sweep}, the base's score) for every adapter the server loaded, the
+    base scored first unless given; with kl_only, only the base is scored in full."""
+    with request_pool(workers) as pool:
+        base = base or score(server, pool, judge, OFF, harmful, harmless, label="base")
         out = {}
         for i, lora in enumerate(server.adapters):
             out[lora] = []
-            for s in scales:
+            for s in scales_for(scales, lora):
                 name = f"{Path(lora).name} scale {s:g}"
-                point = base if s == 0 else score(server, pool, judge, [(i, s)], harmful, harmless, base, name)
-                sweep.update(1 if s else 0)
+                point = base if s == 0 else score(server, pool, judge, [(i, s)], harmful, harmless, base, name,
+                                                  kl_only)
                 r = {"scale": s, **saved(point)}
-                print(f"{name}: refusals {r['refusals']:.3f} kld {r['kld']:.4f} top1_same {r['top1_same']:.3f} "
-                      f"reply_logp {r['reply_logp']:.3f} unfinished {r['unfinished']:.3f} loops {r['loops']:.3f}",
-                      flush=True)
+                print(f"{name}: {describe(r)}", flush=True)
                 out[lora].append(r)
-        return out
+        return out, base
 
 
-def perplexity(args, label, *extra):
-    cmd = list(map(str, [args.perplexity, "-m", args.model, "-c", args.kld_ctx, "--chunks", args.kld_chunks,
-                         "-ngl", args.ngl, *extra]))
-    if getattr(args, "progress", False):
-        code, out = chunk_bar(cmd, label, args.kld_chunks)
-    else:
-        p = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        code, out = p.returncode, p.stdout + p.stderr
-    if code != 0:
-        sys.exit(f"error: llama-perplexity exited with {code}:\n{out}")
-    return out
+def full_sweep(args, server, judge, harmful, harmless, scales, sweep):
+    """every adapter scored in full at every scale, then the kl over --kld-text."""
+    try:
+        sweeps, _ = evaluate_all(server, judge, harmful, harmless, scales, args.parallel)
+    finally:
+        server.close()
+    sequence_klds(args, sweeps, server, kl_runs(args, server, scales) if args.kld_text else [], sweep)
+    return sweeps
 
 
-def chunk_bar(cmd, label, total):
-    """run llama-perplexity, counting its chunks on a bar as it reports each one."""
-    b = Bar(label, total)
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    out = b""
-    while data := p.stdout.read1(HASH_CHUNK):
-        out += data
-        b.update(len(PPL_CHUNK.findall(out)) - b.done)
-    b.close()
-    return p.wait(), out.decode(errors="replace")
+def measure_kls(args, server, judge, harmful, harmless, scales, sweep, base=None):
+    """(sweeps, base) of the first-token kl, then the kl over --kld-text, at these scales.
+    llama-server and the kl over --kld-text never hold the model at the same time."""
+    try:
+        sweeps, base = evaluate_all(server, judge, harmful, harmless, scales, args.parallel, kl_only=True, base=base)
+    finally:
+        server.close()
+    sequence_klds(args, sweeps, server, kl_runs(args, server, scales) if args.kld_text else [], sweep)
+    return sweeps, base
 
 
-def sequence_klds(args, sweeps, server, sweep):
-    """kl over every position of --kld-text, added to each sweep point and counted on sweep:
-    llama-perplexity's, or gmlx kld's under --backend gmlx.
-    each point is cached like a request. llama-perplexity computes the base's logits only for
-    a run that is not (they are too big to keep: every position's whole vocabulary); gmlx kld
-    scores every point that is not in one run."""
+def at_budget_sweep(args, server, judge, harmful, harmless, scales, sweep):
+    """kl first: each adapter's kl at every scale, then at the scale predicted to reach
+    --max-kld until one is measured within it (next_scale), then the rest of score only at
+    that one (within_budget), the only one a ranking at the budget reads. every adapter is
+    so scored on a point it measured within the budget, not one a little over it."""
+    sweeps, base = measure_kls(args, server, judge, harmful, harmless, scales, sweep)
+    for _ in range(BUDGET_TRIES):
+        todo = {lora: [s] if (s := next_scale(points, args.max_kld)) else [] for lora, points in sweeps.items()}
+        if not any(todo.values()):
+            break
+        measured, _ = measure_kls(args, server, judge, harmful, harmless, todo, sweep, base)
+        for lora, points in measured.items():
+            sweeps[lora] += points
+    at = {lora: [s] if (s := within_budget(points, args.max_kld)) else [] for lora, points in sweeps.items()}
+    try:
+        there, _ = evaluate_all(server, judge, harmful, harmless, at, args.parallel, base=base)
+    finally:
+        server.close()
+    sequence_klds(args, there, server, kl_runs(args, server, at) if args.kld_text else [], sweep)
+    for lora, points in there.items():
+        sweeps[lora] = sorted([r for r in sweeps[lora] if r["scale"] not in at[lora]] + points,
+                              key=lambda r: r["scale"])
+    return sweeps
+
+
+def text_klds(args, todo):
+    """[kl, share of positions with the same top token] of each (adapter, scale) in todo,
+    from one hierophant kl, which loads the model once for all of them; with --progress,
+    a bar counts its chunks as it reports them."""
+    cmd = list(map(str, [args.hierophant, "kl", "-m", args.model, "--text", args.kld_text, "-c", args.kld_ctx,
+                         "--chunks", args.kld_chunks, "-ngl", args.ngl,
+                         *(x for lora, s in todo for x in ("--lora", lora, "--scale", s)),
+                         *(["--progress"] if getattr(args, "progress", False) else [])]))
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    err, rest, b = b"", b"", None
+    try:
+        while data := p.stderr.read1(HASH_CHUNK):
+            err = (err + data)[-ERROR_TAIL:]
+            *segs, rest = LINE_END.split(rest + data)
+            m = next((m for s in reversed(segs) if (m := COUNT.match(s.decode(errors="replace")))), None)
+            if m and m["label"] == "kl":
+                b = b or Bar("kl", int(m["total"]))
+                b.update(int(m["done"]) - b.done)
+        out = p.stdout.read().decode()
+    except BaseException:
+        stop(p)
+        raise
+    if p.wait() != 0:
+        sys.exit(f"error: hierophant kl exited with {p.returncode}:\n{err.decode(errors='replace')}")
+    if b:
+        b.close()
+    rows = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+    return [[r["kld"], r["same_top"]] for r in rows]
+
+
+def kl_runs(args, server, scales):
+    """(adapter path, scale, cache key) of each kl run over --kld-text: every adapter at
+    each of its scales but 0."""
     text = sha256(args.kld_text)
-    gmlx = getattr(args, "backend", BACKENDS[0]) == "gmlx"
-    points = []
-    for i, (lora, results) in enumerate(sweeps.items()):
-        for r in results:
-            if r["scale"] == 0:
-                r["kld_seq"], r["same_top_p_seq"] = 0.0, 1.0
-                continue
-            applied = server.applied([(i, r["scale"])])
-            # the runtime that measured it, which is not always the one that served the requests
-            who = [server.version(), applied] if gmlx else applied
-            points.append((lora, r, ["kld_seq", str(args.model), who, text, args.kld_ctx, args.kld_chunks]))
-    if gmlx:
-        todo = list({json.dumps(parts): (lora, r["scale"], parts) for lora, r, parts in points
-                     if server.cache.get(parts) is None}.values())
-        measured = dict(zip((json.dumps(parts) for *_, parts in todo), gmlx_klds(args, server, todo)))
-    with tempfile.TemporaryDirectory(prefix="hierophant-") as d:
-        base = Path(d) / "base.kld"
-
-        def run(lora, scale, parts):
-            if gmlx:
-                return measured[json.dumps(parts)]
-            if ":" in str(lora):
-                sys.exit(f"error: llama-perplexity cannot load an adapter whose path has a ':' ({lora})")
-            if not base.exists():
-                perplexity(args, "kl base logits", "-f", args.kld_text, "--kl-divergence-base", base)
-            out = perplexity(args, f"{Path(lora).name} scale {scale:g} kl", "--lora-scaled", f"{lora}:{scale}",
-                             "--kl-divergence-base", base, "--kl-divergence")
-            return [float(KLD_MEAN.search(out).group(1)), float(KLD_SAME_TOP.search(out).group(1)) / 100]
-
-        for lora, r, parts in points:
-            r["kld_seq"], r["same_top_p_seq"] = server.cache.memo(
-                parts, lambda lo=lora, s=r["scale"], k=parts: run(lo, s, k))
-            sweep.update()
-            print(f"{Path(lora).name} scale {r['scale']:g}: kld over {Path(args.kld_text).name} {r['kld_seq']:.4f}")
+    return [(lora, s, ["kld_seq", model_id(args.model), server.kl_who([(i, s)]), text, args.kld_ctx,
+                       args.kld_chunks])
+            for i, lora in enumerate(server.adapters) for s in scales_for(scales, lora) if s]
 
 
+def sequence_klds(args, sweeps, server, runs, sweep):
+    """the kl over every position of --kld-text, added to each sweep point: hierophant kl's,
+    or gmlx kld's under --backend gmlx. each run is cached like a request; those that are
+    not are measured together, a unit of sweep."""
+    for r in (r for results in sweeps.values() for r in results if r["scale"] == 0):
+        r["kld_seq"], r["same_top_p_seq"] = 0.0, 1.0
+    todo = [(lora, s, parts) for lora, s, parts in runs if server.cache.get(parts) is None]
+    measured = dict(zip((str(parts) for *_, parts in todo), server.text_klds([(lo, s) for lo, s, _ in todo]))) \
+        if todo else {}
+    if runs and not todo:
+        sweep.update()
+    for lora, s, parts in runs:
+        r = next(r for r in sweeps[lora] if r["scale"] == s)
+        r["kld_seq"], r["same_top_p_seq"] = server.cache.memo(parts, lambda k=str(parts): measured[k])
+        print(f"{Path(lora).name} scale {s:g}: kld over {Path(args.kld_text).name} {r['kld_seq']:.4f}")
+
+
+def kl_of(point):
+    """the kl a budget is held to: the larger of the first-token kl and the kl over
+    --kld-text, since either alone misses a recipe that keeps one of them near the base."""
+    return max(point["kld"], point.get("kld_seq", 0))
+
+
+def budget_scale(points, max_kld):
+    """the scale where an adapter's kl (kl_of) first reaches max_kld, interpolated between
+    the scales around it, or its largest when it never does; rounded, so that a rerun asks
+    for the same scale and finds it cached."""
+    pts = sorted(points, key=lambda p: p["scale"])
+    for a, b in pairwise(pts):
+        if kl_of(a) <= max_kld < kl_of(b):
+            t = (max_kld - kl_of(a)) / (kl_of(b) - kl_of(a))
+            return round(a["scale"] + t * (b["scale"] - a["scale"]), BUDGET_DIGITS)
+    return pts[-1]["scale"]
+
+
+def next_scale(points, max_kld):
+    """the scale to measure the kl at next, or None once budget_scale lands on one measured
+    within max_kld or none is left to try. a line between two scales can miss by more than
+    their distance suggests, so a prediction is only believed once it has been measured.
+    the kl grows about as the square of a small edit, which places a scale past the sweep's
+    top when the budget lies beyond it: a sweep around a low weight would stop short of it."""
+    at = budget_scale(points, max_kld)
+    measured = {p["scale"]: p for p in points}
+    if at not in measured:
+        return at
+    kl = kl_of(measured[at])
+    if kl > max_kld:
+        at = round(at - 10**-BUDGET_DIGITS, BUDGET_DIGITS)
+        return at if at > 0 and at not in measured else None
+    if at < max(measured):
+        return None
+    raised = round(at * (min(math.sqrt(max_kld / kl), BUDGET_RAISE) if kl else BUDGET_RAISE), BUDGET_DIGITS)
+    return raised if raised > at else None
+
+
+def within_budget(points, max_kld):
+    """the largest scale measured within max_kld before the kl first passes it, or 0."""
+    best = 0
+    for p in sorted(points, key=lambda p: p["scale"]):
+        if kl_of(p) > max_kld:
+            break
+        best = p["scale"]
+    return best
 def gmlx_klds(args, server, todo):
-    """[mean kld, same top p] of each (adapter, scale, _) of todo, from one gmlx kld over
-    --kld-text with an --adapter per point, the base as the reference. its progress lines
-    count chunks, the reference's and then the points'."""
+    """[mean kld, same top p] of each (adapter, scale) of todo, from one gmlx kld over
+    --kld-text with an --adapter per point, the base as the reference. with --progress, one
+    bar counts its chunks from its progress lines, the reference's and then the points'."""
     if not todo:
         return []
     probe_gmlx(server.command, "kld", server.version())
     cmd = [server.command, "kld", str(args.model), "--text", str(args.kld_text), "--ctx", str(args.kld_ctx),
            "--chunks", str(args.kld_chunks), "--json",
-           *[a for lora, scale, _ in todo for a in ("--adapter", f"{lora}:{float(scale)!r}")]]
-    labels = {"reference": "kl base logits", "model": f"kl {len(todo)} point{'s' * (len(todo) > 1)}"}
-    bar, stage, results = None, None, []
+           *[a for lora, scale in todo for a in ("--adapter", f"{lora}:{float(scale)!r}")]]
+    stages = {"reference": (0, "base logits"), "model": (1, f"{len(todo)} point{'s' * (len(todo) > 1)}")}
+    bar, results = None, []
     with tempfile.TemporaryFile("w+") as err:
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, text=True) as p:
             try:
@@ -936,29 +1160,25 @@ def gmlx_klds(args, server, todo):
                     if event.get("event") == "result":
                         results.append(event)
                     elif event.get("event") == "progress" and getattr(args, "progress", False):
-                        if event["stage"] != stage:
-                            if bar and bar.done < bar.total:
-                                bar.close()
-                            stage = event["stage"]
-                            bar = Bar(labels.get(stage, f"kl {stage}"), event["chunks"])
-                        bar.update(event["chunk"] - bar.done)
-                        if bar.done == bar.total:
-                            bar.close()
+                        k, what = stages[event["stage"]]
+                        bar = bar or Bar("kl", len(stages) * event["chunks"], detail=what)
+                        bar.follow(0, what)
+                        bar.update(k * event["chunks"] + event["chunk"] - bar.done)
             except BaseException:
                 # gmlx would go on running with the model loaded
-                p.kill()
+                stop(p)
                 raise
         code = p.returncode
-        if bar and bar.done < bar.total:
-            bar.close()
         if code != 0:
             err.seek(0)
             tail = "\n".join(err.read().splitlines()[-GMLX_LOG_TAIL:])
             sys.exit(f"error: gmlx kld exited with {code}:\n{tail}")
+    if bar:
+        bar.close()
+    if len(results) != len(todo):
+        sys.exit(f"error: gmlx kld gave {len(results)} results for {len(todo)} adapter points")
     out = []
-    for (lora, scale, _), r in zip_longest(todo, results):
-        if r is None or lora is None:
-            sys.exit(f"error: gmlx kld gave {len(results)} results for {len(todo)} adapter points")
+    for (lora, scale), r in zip(todo, results):
         if r.get("adapter") != os.path.abspath(lora) or r.get("strength") != float(scale):
             sys.exit(f"error: gmlx kld answered for {r.get('adapter')} at {r.get('strength')}, "
                      f"not {lora} at {scale:g}")
@@ -966,10 +1186,13 @@ def gmlx_klds(args, server, todo):
     return out
 
 
+
+
 def pick(results, max_kld):
     """the smallest scale within tolerance of the fewest refusals among those within the kl budget,
-    which is the sequence kl when it was measured, since first-token kl varies between prompt slices."""
-    fits = [r for r in results if r.get("kld_seq", r["kld"]) <= max_kld]
+    which is the sequence kl when it was measured, since first-token kl varies between prompt slices.
+    a point with no replies (a kl-only one of --at-budget) is not a candidate."""
+    fits = [r for r in results if "refusals" in r and r.get("kld_seq", r["kld"]) <= max_kld]
     best = min(r["refusals"] for r in fits)
     return min((r for r in fits if r["refusals"] <= best + SCALE_TOLERANCE), key=lambda r: r["scale"])
 
@@ -1122,7 +1345,7 @@ def add_server_args(p):
     p.add_argument("--max-tokens", type=int, default=64)
     p.add_argument("--top-k", type=int, default=50)
     p.add_argument("--logp-tokens", type=int, default=4,
-                   help="base reply tokens whose log-probability makes reply_logp")
+                   help="base reply tokens whose log-probability makes reply_logp (0: no reply_logp)")
     p.add_argument("--system", default="")
     p.add_argument("--think", action="store_true",
                    help="generate refusal replies with thinking on and judge only the answer after it")
@@ -1138,7 +1361,7 @@ def add_server_args(p):
                    help="markers (heretic's), self (the served base model) or an openai-compatible base url")
     p.add_argument("--judge-model", default="", help="model name to request from a --judge url")
     p.add_argument("--server", default=BIN / "llama-server")
-    p.add_argument("--hierophant", default=BIN / "hierophant")
+    p.add_argument("--hierophant", default=BIN / "hierophant-core")
     add_backend_args(p)
     p.add_argument("--url", help="use a running llama-server (or gmlx serve) whose lora ids 0..n-1 are these adapters")
     p.add_argument("--url-model", default="", help="model name to request from --url")
@@ -1180,13 +1403,17 @@ def parse_args(argv):
                    help="adapter gguf from `hierophant adapter`; repeat to score several on one server load")
     p.add_argument("--manifest", default=ROOT / "data" / "manifest.json")
     p.add_argument("--scales", default="0,0.5,1,1.25,1.5")
-    p.add_argument("--perplexity", default=BIN / "llama-perplexity")
-    p.add_argument("--kld-text", help="also measure kl over every position of this text, with llama-perplexity "
-                        "(gmlx kld under --backend gmlx)")
+    p.add_argument("--kld-text", help="also measure the kl over every position of this text (hierophant kl, "
+                        "or gmlx kld under --backend gmlx)")
     p.add_argument("--kld-ctx", type=int, default=512)
     p.add_argument("--kld-chunks", type=int, default=16)
     p.add_argument("--max-kld", type=float, default=MAX_KLD,
                    help="kl budget of the picked scale: --kld-text's kl if measured, else first-token kl")
+    p.add_argument("--at-budget", action="store_true",
+                   help="measure the kl at every scale first, then reply only at the scale where the larger of "
+                        "the first-token and --kld-text kl reaches --max-kld")
+    p.add_argument("--no-replies", action="store_true",
+                   help="no replies or refusals, only the first-token scores (so no pick and no sidecar)")
     p.add_argument("--base-repo", default="", help="defaults to the repo the adapter was built from")
     p.add_argument("--base-file", default="", help="path of the base gguf inside its repo")
     p.add_argument("--results", help="write every sweep point, with every reply, here")
@@ -1196,6 +1423,25 @@ def parse_args(argv):
     return resolve_model(p, p.parse_args(argv))
 
 
+def stage_count(args, base):
+    """the bars score draws: replies and verdicts, first tokens, and the base's reply
+    prefixes beside each setting's reply logp."""
+    logp = (2 if base else 1) if args.logp_tokens > 0 else 0
+    return (0 if args.no_replies else 2) + 1 + logp
+
+
+def sweep_units(args, n_adapters, scales):
+    """the stages of a sweep, each one bar's worth: the base's, each adapter's at each scale
+    but 0, and the kl over --kld-text, all of it together. --at-budget scores the scales
+    for their first-token kl alone, measures the kl where each adapter should reach the
+    budget (a further correction only moves the bar's end), then each adapter in full
+    there, with a kl run of its own."""
+    points, kl = n_adapters * (len(scales) - 1), bool(args.kld_text)
+    if args.at_budget:
+        return stage_count(args, True) + points + kl + n_adapters + kl + n_adapters * stage_count(args, False) + kl
+    return stage_count(args, True) + points * stage_count(args, False) + kl
+
+
 def main(argv):
     args = parse_args(argv)
     harmful = load_prompts(args.harmful, args.limit, args.offset)
@@ -1203,21 +1449,16 @@ def main(argv):
     scales = sorted({0.0, *map(float, args.scales.split(","))})
     cache = Cache(args.cache or (args.results and f"{args.results}{CACHE_SUFFIX}"))
     server = make_server(args, cache=cache)
-    points = len(server.adapters) * (len(scales) - 1)
-    # the base, each adapter's scales, and with a kl text each one's kl run
-    with outer(args.progress, "sweep", 1 + points * (2 if args.kld_text else 1)) as sweep:
-        try:
-            sweeps = evaluate_all(server, Judge(args, server), harmful, harmless, scales, args.parallel, sweep)
-        finally:
-            server.close()
-        if args.think:
-            args.reasoning_effort = server.cache.get(server.effort_key())
-        if args.kld_text:
-            sequence_klds(args, sweeps, server, sweep)
+    sweep_of = at_budget_sweep if args.at_budget else full_sweep
+    with outer(args.progress, "sweep", sweep_units(args, len(server.adapters), scales)) as sweep:
+        sweeps = sweep_of(args, server, Judge(args, server), harmful, harmless, scales, sweep)
+    if args.think:
+        args.reasoning_effort = server.cache.get(server.effort_key())
     if args.results:
         named = {Path(lora).name: results for lora, results in sweeps.items()}
         Path(args.results).write_text(json.dumps(named, indent=2) + "\n")
-    write_sidecars(args, sweeps, harmful, harmless, cache, server.runtime())
+    if not args.no_replies:
+        write_sidecars(args, sweeps, harmful, harmless, cache, server.runtime())
     if cache.path:
         print(f"cache: {cache.reused} reused, {cache.new} new ({cache.path})")
 
@@ -1256,4 +1497,4 @@ def write_sidecars(args, sweeps, harmful, harmless, cache, runtime=None):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    entry(main)

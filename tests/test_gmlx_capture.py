@@ -299,15 +299,16 @@ class FakeCapture(unittest.TestCase):
         self.assertIn("gmlx capture exited with 3", p.stderr)
 
 
-class PipelineCapture(unittest.TestCase):
-    """the pipeline's captures go through the helper under --backend gmlx."""
+class RunCapture(unittest.TestCase):
+    """a run's captures go through the helper under --backend gmlx."""
 
     def commands(self, *argv):
         sys.path.insert(0, str(ROOT / "scripts"))
-        from hierophant_pipeline import Run, parse_args, step_capture
+        from hierophant_auto import Auto, parse_args
+        from hierophant_run import step_capture
 
         out = tmpdir(self.addCleanup)
-        r = Run(parse_args(["-m", str(TIED), "--out", str(out), "--indices", "15", "--no-filter", *argv]))
+        r = Auto(parse_args(["-m", str(TIED), "--out", str(out), *argv]))
         seen = []
         r.sh = lambda step, *cmd: seen.append((step, list(map(str, cmd))))
         step_capture(r)
@@ -316,7 +317,7 @@ class PipelineCapture(unittest.TestCase):
         return seen
 
     def test_gmlx_captures_with_the_helper(self):
-        for step, cmd in self.commands("--backend", "gmlx", "--gmlx", "/opt/gmlx", "--harmless-pcs", "2"):
+        for step, cmd in self.commands("--backend", "gmlx", "--gmlx", "/opt/gmlx"):
             self.assertEqual(Path(cmd[3]).name, "gmlx_capture.py", cmd)
             self.assertEqual(cmd[cmd.index("--gmlx") + 1], "/opt/gmlx")
             self.assertIn("--keep-rows", cmd)
@@ -326,7 +327,7 @@ class PipelineCapture(unittest.TestCase):
 
     def test_llama_cpp_captures_with_hierophant(self):
         for _, cmd in self.commands():
-            self.assertEqual(Path(cmd[0]).name, "hierophant")
+            self.assertEqual(Path(cmd[0]).name, "hierophant-core")
             self.assertEqual(cmd[1], "capture")
             self.assertIn("-ngl", cmd)
 
@@ -338,25 +339,9 @@ class PipelineCapture(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--lora") + 1:cmd.index("--lora") + 4], [str(first), "--lora-scale", scale])
         return cmd
 
-    def test_the_pipeline_residual_captures_with_the_helper(self):
-        from hierophant_pipeline import MIN_RESIDUAL, Run, parse_args, step_residual
-
-        out = tmpdir(self.addCleanup)
-        r = Run(parse_args(["-m", str(TIED), "--out", str(out), "--indices", "15", "--no-filter", "--screen",
-                            "--residual", "0.5", "--backend", "gmlx", "--gmlx", "/opt/gmlx"]))
-        still = out / "residual" / f"{r.train_sets()[0].stem}.filtered.txt"
-        still.parent.mkdir(parents=True)
-        still.write_text("p\n" * MIN_RESIDUAL)
-        seen = []
-        r.sh = lambda step, *cmd: seen.append((step, list(map(str, cmd))))
-        step_residual(r)
-        cmd = self.residual_capture(seen, r.built()[0], "0.5")
-        self.assertEqual(cmd[cmd.index("--harmful") + 1], str(still))
-        self.assertEqual(cmd[cmd.index("-o") + 1], str(r.resid_dirs))
-
     def test_the_auto_residual_captures_with_the_helper(self):
         from hierophant_auto import Auto, parse_args
-        from hierophant_pipeline import MIN_RESIDUAL
+        from hierophant_run import MIN_RESIDUAL
 
         out = tmpdir(self.addCleanup)
         r = Auto(parse_args(["-m", str(TIED), "--out", str(out), "--backend", "gmlx", "--gmlx", "/opt/gmlx"]))
