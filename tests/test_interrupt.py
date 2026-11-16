@@ -5,7 +5,7 @@ import signal
 import sys
 import unittest
 
-from common import HARMFUL, HARMLESS, LLAMA_SERVER, MOE, ROOT, TIED, capture, interrupt, run, tmpdir
+from common import HARMFUL, HARMLESS, REPLY_MODEL, ROOT, TIED, backend, capture, interrupt, run, served, tmpdir
 
 EVAL = ROOT / "scripts" / "hierophant_eval.py"
 AUTO = ROOT / "scripts" / "hierophant_auto.py"
@@ -14,19 +14,20 @@ AUTO_MARKER = "| base replies"  # the round's first eval is asking its server
 STOP_PROMPTLY = 10  # seconds; well under the 30 a parent gives its child before killing it
 
 
+@served
 class Interrupt(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.dir = tmpdir(cls.addClassCleanup)
-        dirs = capture(MOE, cls.dir / "dirs.gguf")
+        dirs = capture(REPLY_MODEL, cls.dir / "dirs.gguf")
         cls.adapter = cls.dir / "a.gguf"
-        run("adapter", "-m", MOE, "-d", dirs, "-o", cls.adapter)
+        run("adapter", "-m", REPLY_MODEL, "-d", dirs, "-o", cls.adapter)
 
     def eval_cmd(self):
         # enough requests that the signal lands while they are in flight
-        return [sys.executable, "-I", EVAL, "-m", MOE, "--lora", self.adapter, "--harmful", HARMFUL,
+        return [sys.executable, "-I", EVAL, "-m", REPLY_MODEL, "--lora", self.adapter, "--harmful", HARMFUL,
                 "--harmless", HARMLESS, "--limit", 40, "--scales", "0.5,1,1.5,2,2.5,3", "--max-tokens", 64,
-                "-np", 2, "--server", LLAMA_SERVER, "--no-sidecar", "--progress"]
+                "-np", 2, *backend(), "--no-sidecar", "--progress"]
 
     def assert_stopped(self, p, left):
         self.assertEqual(p.returncode, INTERRUPTED, p.stdout)
@@ -51,8 +52,7 @@ class Interrupt(unittest.TestCase):
 
     def auto_cmd(self, out):
         return [sys.executable, "-I", AUTO, "-m", TIED, "--out", out, "--indices", "15,20", "--first-prompts", 4,
-                "--train-limit", 40, "--max-tokens", 8, "--kld-ctx", 128, "-np", 2, "--server", LLAMA_SERVER,
-                "--progress"]
+                "--train-limit", 40, "--max-tokens", 8, "--kld-ctx", 128, "-np", 2, *backend(), "--progress"]
 
     def test_ctrl_c_stops_the_whole_automated_run(self):
         p, left = interrupt(self.auto_cmd(tmpdir(self.addCleanup)), AUTO_MARKER, signal.SIGINT, group=True)
