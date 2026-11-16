@@ -404,9 +404,10 @@ adapter` still builds every adapter. `-ngl` and `-c` do not apply, and
 `-np` only sets how many requests are in flight. a run's outputs belong to
 the backend that made them: the default output folder ends in `--gmlx`,
 the cache keys name the gmlx version, and a run started on one backend
-refuses to continue on the other. `publish REPO:QUANT` without a config
-looks for the llama.cpp run's folder, so publish a gmlx run's best by its
-path. hierophant checks for each gmlx feature before it first uses it and
+refuses to continue on the other. a config records scores measured on
+llama.cpp, so `accept` refuses a run scored on gmlx and a build on gmlx
+accepts nothing; `publish REPO:QUANT` without a config looks for the
+llama.cpp run's folder, so publish a gmlx run's best by its path. hierophant checks for each gmlx feature before it first uses it and
 says to upgrade gmlx when one is missing.
 
 gmlx takes expert lora only on the down projections, the only expert

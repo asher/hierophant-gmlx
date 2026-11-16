@@ -164,7 +164,8 @@ def summary(configs):
 
 
 def run_dir(repo, quant):
-    """a run's default directory, which hierophant_run.default_out also names."""
+    """a llama.cpp run's default directory, which hierophant_run.default_out also names; a
+    gmlx run's ends in --gmlx, and no config records one."""
     return Path("out") / f"{repo.replace('/', '--')}--{quant}"
 
 

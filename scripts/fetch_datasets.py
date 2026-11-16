@@ -3,7 +3,7 @@
 
 directions come from the train splits, evaluation from the test splits, so the
 prompts that pick the direction are never the ones that score it. a slice of
-wikitext is fetched as plain text for llama-perplexity's kl divergence.
+wikitext is fetched as plain text for hierophant kl's kl divergence.
 """
 
 import argparse

@@ -362,7 +362,6 @@ class Server:
     def check(self):
         """what a backend checks of a running server before the first request."""
 
-
     def effort_key(self):
         runtime = self.runtime()
         return ["effort", settings_of(self.args, "replies"), *([runtime] if runtime else [])]
@@ -551,7 +550,6 @@ class Server:
                 return None
             total += top.get(token, min(top.values()))
         return total / len(prefix)
-
 
 
 def top_logprobs(c):
@@ -1151,6 +1149,8 @@ def within_budget(points, max_kld):
             break
         best = p["scale"]
     return best
+
+
 def gmlx_klds(args, server, todo):
     """[mean kld, same top p] of each (adapter, scale) of todo, from one gmlx kld over
     --kld-text with an --adapter per point, the base as the reference. with --progress, one
@@ -1201,8 +1201,6 @@ def gmlx_klds(args, server, todo):
                      f"not {lora} at {scale:g}")
         out.append([float(r["mean_kld"]), float(r["same_top_p"])])
     return out
-
-
 
 
 def pick(results, max_kld):

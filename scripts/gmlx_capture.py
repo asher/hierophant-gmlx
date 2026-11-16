@@ -22,10 +22,10 @@ from gguf_lite import KV_BOOL, KV_F32, KV_STRING, KV_U32, TYPE_F16, TYPE_F32, Re
 from hierophant_eval import (
     BIN,
     add_model_args,
+    entry,
     gmlx_command,
     gmlx_version,
     load_prompts,
-    entry,
     names_of,
     probe_gmlx,
     resolve_model,

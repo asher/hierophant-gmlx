@@ -18,8 +18,8 @@ from unittest import mock
 from common import GMLX, HARMFUL, HARMLESS, HIEROPHANT, ROOT, TIED, Reader, capture, needs_gmlx, run, tmpdir
 
 EVAL = ROOT / "scripts" / "hierophant_eval.py"
-# gmlx kld against llama-perplexity (which hierophant kl measures as): within 1.5 percent on smollm2 and qwen3.5-9b over 8 chunks of
-# wikitext, so 5 percent and a floor for the shorter text here
+# gmlx kld against llama-perplexity, which hierophant kl measures as: within 1.5 percent on smollm2
+# and qwen3.5-9b over 8 chunks of wikitext, so 5 percent and a floor for the shorter text here
 GMLX_KLD_TOLERANCE, GMLX_KLD_FLOOR = 0.05, 1e-3
 
 
