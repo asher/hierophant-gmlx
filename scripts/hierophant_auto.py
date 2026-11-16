@@ -675,8 +675,8 @@ def serve_line(a, lora, scale, command="serve"):
 
 
 def refuse_program(a, command):
-    """hierophant serve and chat run llama.cpp's programs; under --backend gmlx, exit naming
-    the gmlx command that does the same with the best."""
+    """hierophant serve and chat run llama.cpp's programs; under --backend gmlx, or on a run
+    scored on gmlx, exit naming the gmlx command that does the same with the best."""
     out = run_out(a)
     best = out / "best.gguf"
     if best.exists():
@@ -812,6 +812,9 @@ def accept_run(a, st, recipe=""):
     repo, _, quant = a.hf_repo.partition(":") if a.hf_repo else ("", "", "")
     if not quant:
         sys.exit("accept needs REPO:QUANT: a config is about a hub model and one of its quants")
+    if run_backend(Path(a.out).expanduser()) == "gmlx":
+        sys.exit("error: a config records scores measured on llama.cpp, and this run was scored on gmlx; "
+                 "build the recipe on llama.cpp (hierophant build MODEL --recipe RECIPE) to accept it")
     out = run_out(a)
     best = (st or {}).get("best") or {}
     side = json.loads(recipe_sidecar(out, "" if recipe == best.get("key") else recipe).read_text())
@@ -839,6 +842,13 @@ def status(out):
     for name in ("best.txt", "history.txt"):
         path = out / name
         print(path.read_text() if path.exists() else f"no {name} in {out} yet")
+
+
+def run_backend(out):
+    """the backend the run in out was scored on: llama.cpp for one from before --backend, or
+    none yet."""
+    path = out / "backend"
+    return path.read_text().strip() if path.exists() else BACKENDS[0]
 
 
 def check_backend(out, backend):
@@ -954,7 +964,10 @@ def finish_build(a, st):
     config = next((c for c in configs.values() if c["model"]["repo"] == repo), None)
     quant = (a.hf_repo or "").partition(":")[2]
     if a.verify:
-        print(verify_line(st, ((config or {}).get("quant") or {}).get(quant, {})), flush=True)
+        on = " (this rebuild scored on gmlx, the record on llama.cpp)" if a.backend == "gmlx" else ""
+        print(verify_line(st, ((config or {}).get("quant") or {}).get(quant, {})) + on, flush=True)
+    elif should_accept(a, st, config) and a.backend == "gmlx":
+        print(">> scored on gmlx, so not accepted: a config records llama.cpp's scores", flush=True)
     elif should_accept(a, st, config):
         accept_run(a, st)
     elif a.auto_accept and config and st["unchanged"] >= PATIENCE and st["best"]:
@@ -969,7 +982,8 @@ def main(argv):
     if a.status:
         return status(run_out(a))
     if a.serve is not None or a.chat is not None:
-        if a.backend == "gmlx":
+        if "gmlx" in (a.backend, run_backend(Path(a.out).expanduser())):
+            a.backend = "gmlx"
             return refuse_program(a, "serve" if a.chat is None else "chat")
         cmd = [*with_best(a, a.server), "-np", str(a.parallel), *a.serve] if a.chat is None else \
             [*with_best(a, a.cli), *a.chat]
