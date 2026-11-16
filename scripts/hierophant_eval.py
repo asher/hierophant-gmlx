@@ -1175,6 +1175,8 @@ def gmlx_klds(args, server, todo):
                     if event.get("event") == "result":
                         results.append(event)
                     elif event.get("event") == "progress" and getattr(args, "progress", False):
+                        if event["stage"] not in stages:
+                            continue  # a stage a newer gmlx added moves no bar
                         k, what = stages[event["stage"]]
                         bar = bar or Bar("kl", len(stages) * event["chunks"], detail=what)
                         bar.follow(0, what)
