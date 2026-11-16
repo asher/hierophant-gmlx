@@ -67,7 +67,10 @@ LOW_EFFORT = "low"  # what --reasoning-effort auto asks for, where the chat temp
 BACKENDS = ("llama.cpp", "gmlx")  # what serves the model: llama-server, or gmlx serve
 GMLX_MODEL = "base"  # the id of the one model in the config gmlx serve is started with
 GMLX_TOP_K = 100  # the most top logprobs gmlx returns (its TOP_LOGPROBS_K ceiling)
-GMLX_STOP_GRACE = 60  # seconds gmlx serve has to exit on SIGTERM before it is killed
+# seconds gmlx serve has to exit on sigterm before it is killed, as long as llama-server gets: it
+# exits in a fraction of a second when idle, but first finishes every reply in flight, and a
+# second sigterm does not hurry it (gmlx stop kills it the same way, after its own timeout)
+GMLX_STOP_GRACE = 2 * SERVER_STOP_GRACE
 GMLX_LOG_TAIL = 20  # lines of a failed gmlx serve's log quoted in the error
 TOKEN_ID = "token_id:"  # how gmlx names each logprob token under return_tokens_as_token_ids
 # logprob requests sample greedily from the raw distribution: the reply prefix is the
@@ -679,8 +682,9 @@ class GmlxServer(Server):
         return next((m for m in data if m.get("default")), data[0] if len(data) == 1 else None)
 
     def close(self):
-        """stop the gmlx serve this script started, on one sigterm, which it honours once
-        its replies in flight end; a later request starts it again."""
+        """stop the gmlx serve this script started: one sigterm, which it honours once its
+        replies in flight end, then a kill after GMLX_STOP_GRACE. a later request starts it
+        again."""
         if self.proc:
             stop(self.proc, GMLX_STOP_GRACE)
             self.log.close()
