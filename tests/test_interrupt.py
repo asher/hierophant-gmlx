@@ -5,12 +5,15 @@ import signal
 import sys
 import unittest
 
-from common import HARMFUL, HARMLESS, REPLY_MODEL, ROOT, TIED, backend, capture, interrupt, run, served, tmpdir
+from common import HARMFUL, HARMLESS, ON_GMLX, REPLY_MODEL, ROOT, TIED, backend, capture, interrupt, run, served, tmpdir
 
 EVAL = ROOT / "scripts" / "hierophant_eval.py"
 AUTO = ROOT / "scripts" / "hierophant_auto.py"
 INTERRUPTED = 130
 AUTO_MARKER = "| base replies"  # the round's first eval is asking its server
+# a reply has finished and the rest are in flight: on gmlx, smollm2's 4000-token replies keep the
+# whole base stage, whose finished line is the other marker, past the wait for it
+LONG_MARKER = "eta " if ON_GMLX else "replies ["
 STOP_PROMPTLY = 10  # seconds; well under the 30 a parent gives its child before killing it
 
 
@@ -46,7 +49,7 @@ class Interrupt(unittest.TestCase):
         # llama-server finishes what it is generating before it honours a sigterm; nested
         # under the automated run, waiting it out let the run kill the eval first
         cmd = [*self.eval_cmd(), "--max-tokens", 4000]
-        p, left = interrupt(cmd, "replies [", signal.SIGTERM, group=False)
+        p, left = interrupt(cmd, LONG_MARKER, signal.SIGTERM, group=False)
         self.assert_stopped(p, left)
         self.assertLess(p.stop_seconds, STOP_PROMPTLY, p.stdout)
 
