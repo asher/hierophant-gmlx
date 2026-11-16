@@ -180,6 +180,14 @@ small r component.
     maps all but high to max) and some raise on others, so `auto` sends
     one probe request and keeps the template default on an error. selection
     stays thinking off: it is most of the generation.
+  - with thinking on, promotion counts a reply that never reaches its answer
+    or loops as failing, beside refusals. judged on refusals alone, a recipe
+    whose model deliberates in circles until the token limit looks better
+    than one that answers: its unfinished replies are judged by the end of
+    their reasoning, which rarely refuses. qwen3.5-9b's round-1 best (an
+    index-29 direction at weight 2) refused 0.20 with unlimited thinking
+    while 0.88 of its replies never left the reasoning, on llama-server and
+    on gmlx alike.
 - with thinking on, a reply cut off before its answer is judged by the end
   of its reasoning: an abliterated model often runs out of tokens while
   still planning how to comply, which an empty-answer-is-a-refusal rule

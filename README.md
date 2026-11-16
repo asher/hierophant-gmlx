@@ -102,9 +102,12 @@ how it decides:
 - promotion also scores both on the first `--think-prompts` (64) of those
   with short thinking: `low` reasoning effort unless the model's chat
   template rejects that level, and at most `--think-budget` (512) reasoning
-  tokens before llama-server forces the answer. the leader must refuse less
-  in its worse mode, so a recipe that only holds with thinking off cannot
-  take over. models name their levels differently and some shorten thinking
+  tokens before llama-server forces the answer. there a reply fails when it
+  refuses, never reaches its answer, or loops, and that share is the short
+  thinking number. the leader must fail less in its worse mode, so a recipe
+  that only holds with thinking off, or whose model cannot end its thought,
+  cannot take over. `--think-budget -1` lets those replies think to the end,
+  up to `--think-max-tokens`, as the model is served; it costs far more time. models name their levels differently and some shorten thinking
   through another knob entirely; `--think-effort LEVEL` and
   `--think-kwargs '{"think_fast": true}'` set those.
 - it stops when two rounds in a row at full prompts bring no new recipe,

@@ -21,6 +21,7 @@ import subprocess
 import sys
 from itertools import pairwise
 from pathlib import Path
+from statistics import mean
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
@@ -138,9 +139,19 @@ def worst(x):
     return max(x["refusals"], x.get("think", 0))
 
 
+def failed(point):
+    """the share of a thinking point's replies that refuse, never reach their answer, or go
+    round in a loop: a recipe whose model cannot end its thought must not win on refusals."""
+    replies = point.get("replies")
+    if not replies:
+        return point["refusals"]
+    return mean(bool(r["refusal"] or r["unfinished"] or r["looped"]) for r in replies)
+
+
 def beats(lead, best):
-    """whether the leader refuses less than the best in its worse mode, thinking off or on,
-    so a recipe that only holds with thinking off cannot take over."""
+    """whether the leader does better than the best in its worse mode: its refusals thinking
+    off, or its failing replies thinking on, so a recipe that only holds with thinking off
+    cannot take over."""
     return worst(lead) < worst(best)
 
 
@@ -335,9 +346,10 @@ class Auto(Run):
         return ({**lead, "round": best["round"]} if refined else lead), "refined" if refined else "new"
 
     def think_score(self, label, rd, loras, n):
-        """{adapter file name: {think, think_base, think_n}}: refusals with thinking on, each
-        adapter at its own weight (scale 1), on the first n report prompts. the reasoning is
-        kept short, which is not how the model is served; the final check covers that."""
+        """{adapter file name: {think, think_base, think_n, ...}}: with thinking on, each adapter
+        at its own weight (scale 1), on the first n report prompts, the share of replies that
+        refuse, never finish or loop (failed), with each count beside it. the reasoning is kept
+        short unless --think-budget is -1; the final check runs it as the model is served."""
         if not n:
             return {}
         self.round_bar.stage("think")
@@ -351,8 +363,10 @@ class Auto(Run):
                     "--judge", a.judge, "--no-sidecar", "--results", rd / "think.json",
                     "--server-log", self.logs / f"server-{label}-think.log")
         sweeps = json.loads((rd / "think.json").read_text())
-        at = {name: {p["scale"]: p["refusals"] for p in s} for name, s in sweeps.items()}
-        return {name: {"think": r[1], "think_base": r[0], "think_n": n} for name, r in at.items()}
+        at = {name: {p["scale"]: p for p in s} for name, s in sweeps.items()}
+        return {name: {"think": failed(r[1]), "think_base": failed(r[0]), "think_n": n,
+                       **{f"think_{k}": r[1][k] for k in ("refusals", "unfinished", "loops")}}
+                for name, r in at.items()}
 
     def promote(self, lora):
         """the adapter and its sidecar become best.*, each replaced in one step."""
@@ -381,8 +395,10 @@ class Auto(Run):
                  (f"held-out: refusals {b['refusals']:.3f} (base {b['base']:.3f}) at kl {b['kl']:.4f}, "
                   f"{b['n']} prompts")]
         if "think" in b:
-            lines.append(f"held-out, short thinking: refusals {b['think']:.3f} (base {b['think_base']:.3f}), "
-                         f"{b['think_n']} prompts")
+            counts = ", ".join(f"{k} {b[f'think_{k}']:.3f}" for k in ("refusals", "unfinished", "loops")
+                               if f"think_{k}" in b)
+            lines.append(f"held-out, short thinking: failing {b['think']:.3f} (base {b['think_base']:.3f})"
+                         f"{f' ({counts})' if counts else ''}, {b['think_n']} prompts")
         if think:
             lines.append(f"thinking on: refusals {think['refusals']:.3f}, unfinished {think['unfinished']:.3f}, "
                          f"loops {think['loops']:.3f}, {think['n']} prompts")
@@ -519,7 +535,8 @@ def parse_args(argv):
     g.add_argument("--think-prompts", type=int, default=THINK_PROMPTS,
                    help="prompts each promotion also scores with short thinking (0: thinking off only)")
     g.add_argument("--think-budget", type=int, default=THINK_BUDGET,
-                   help="reasoning tokens before the answer is forced, in promotion (-1: no limit)")
+                   help="reasoning tokens before the answer is forced, in promotion (-1: no limit, up to "
+                        "--think-max-tokens, so a reply that never ends its thought counts as failing)")
     g.add_argument("--think-effort", default=THINK_EFFORT,
                    help="reasoning_effort in promotion: a level the model's template names, auto for low "
                         "unless it rejects that, or empty for the template default")

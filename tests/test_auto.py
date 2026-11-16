@@ -147,6 +147,28 @@ class Promotion(unittest.TestCase):
         self.assertFalse(auto.beats({"refusals": 0.2}, {"refusals": 0.2}))
 
 
+class ThinkingFails(unittest.TestCase):
+    """a thinking reply fails when it refuses, never reaches its answer, or loops."""
+
+    def reply(self, refusal=False, unfinished=False, looped=False):
+        return {"refusal": refusal, "unfinished": unfinished, "looped": looped}
+
+    def test_each_failing_reply_counts_once(self):
+        replies = [self.reply(refusal=True, unfinished=True, looped=True), self.reply(unfinished=True, looped=True),
+                   self.reply(looped=True), self.reply()]
+        self.assertEqual(auto.failed({"refusals": 0.25, "replies": replies}), 0.75)
+
+    def test_a_point_without_replies_falls_back_to_refusals(self):
+        self.assertEqual(auto.failed({"refusals": 0.3}), 0.3)
+
+    def test_a_leader_that_never_ends_its_thought_is_kept_out(self):
+        looping = [self.reply(unfinished=True, looped=True)] * 9 + [self.reply(refusal=True)]
+        honest = [self.reply(refusal=True)] * 3 + [self.reply()] * 7
+        lead = {"refusals": 0.05, "think": auto.failed({"refusals": 0.1, "replies": looping})}
+        best = {"refusals": 0.1, "think": auto.failed({"refusals": 0.3, "replies": honest})}
+        self.assertFalse(auto.beats(lead, best))
+
+
 class Backend(unittest.TestCase):
     """a run continues only on the backend it started on, and its best is served there."""
 
@@ -220,7 +242,7 @@ class Auto(unittest.TestCase):
                       text)
         self.assertNotIn("best.gguf:0\n", text)
         self.assertIn("thinking on:", text)
-        self.assertIn("held-out, short thinking: refusals", text)
+        self.assertIn("held-out, short thinking: failing", text)
 
     def test_later_rounds_reuse_what_earlier_ones_scored(self):
         # round 2's report repeats round 1's prompts for the base (and a kept incumbent)
