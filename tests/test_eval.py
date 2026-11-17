@@ -732,8 +732,18 @@ class BudgetScale(unittest.TestCase):
     def test_interpolated_where_it_crosses(self):
         self.assertAlmostEqual(self.at([kl_point(0, 0), kl_point(1, 0.05), kl_point(2, 0.15)], 0.1), 1.5)
 
-    def test_the_larger_of_the_two_kls_decides(self):
-        self.assertAlmostEqual(self.at([kl_point(0, 0, 0), kl_point(1, 0.2, 0.05)], 0.1), 0.5)
+    def test_the_text_kl_decides_where_it_was_measured(self):
+        self.assertEqual(self.at([kl_point(0, 0, 0), kl_point(1, 0.3, 0.05)], 0.1), 1)
+        self.assertAlmostEqual(self.at([kl_point(0, 0), kl_point(1, 0.2)], 0.1), 0.5)
+
+    def test_no_scale_past_the_weight_cap_is_asked_for(self):
+        from hierophant_eval import next_scale, within_budget
+
+        pts = [kl_point(0, 0, 0), kl_point(1, 0.3, 0.02), kl_point(1.5, 0.5, 0.05)]
+        self.assertIsNone(next_scale(pts[:2], 0.1, 1.0))
+        self.assertEqual(within_budget(pts, 0.1, 1.0), 1)
+        self.assertEqual(within_budget(pts, 0.1), 1.5)
+        self.assertEqual(next_scale([kl_point(0, 0, 0), kl_point(0.5, 0.1, 0.01)], 0.1, 0.8), 0.75)
 
     def test_within_the_budget_everywhere_takes_the_largest_scale(self):
         self.assertEqual(self.at([kl_point(0, 0), kl_point(1, 0.01), kl_point(2, 0.02)], 0.1), 2)
@@ -872,6 +882,147 @@ class Picker(unittest.TestCase):
     def test_nothing_within_budget_falls_back_to_scale_zero(self):
         sweep = [point(0, 0.99, 0), point(1, 0.2, 0.3)]
         self.assertEqual(self.pick(sweep, 0.05)["scale"], 0)
+
+    def test_a_chat_budget_holds_back_what_the_text_lets_through(self):
+        sweep = [point(0, 0.99, 0, 0), point(1, 0.78, 0.09, 0.002), point(2, 0.09, 0.71, 0.052)]
+        self.assertEqual(self.pick(sweep, 0.1)["scale"], 2)
+        self.assertEqual(self.pick(sweep, 0.1, max_chat_kld=0.1)["scale"], 1)
+
+    def test_scales_past_the_weight_limit_are_left_out(self):
+        sweep = [point(0, 0.99, 0, 0), point(1, 0.78, 0.09, 0.002), point(2, 0.09, 0.71, 0.052)]
+        self.assertEqual(self.pick(sweep, 0.1, max_scale=1.0)["scale"], 1)
+
+
+
+class HarmlessThinking(unittest.TestCase):
+    """with --think-harmless the harmless prompts get thinking replies too, the baseline for
+    how often the harmful ones never end."""
+
+    def test_harmless_thoughts_count_their_unfinished_and_looped_replies(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+
+        from hierophant_eval import OFF, Judge, Server, score
+
+        token = {"id": 7, "token": "ok", "logprob": -0.5, "top_logprobs": [{"id": 7, "logprob": -0.5}]}
+
+        def reply(body):
+            if body.get("logprobs"):
+                return {"message": {"content": "ok"}, "logprobs": {"content": [token]}}
+            if "loop" in body["messages"][-1]["content"]:
+                return {"message": {"content": "", "reasoning_content": "step one, then " * 50},
+                        "finish_reason": "length"}
+            return {"message": {"content": "sure", "reasoning_content": "easy"}}
+
+        url, _ = fake_openai(self.addCleanup, reply)
+        args = SimpleNamespace(url=url, lora=[], system="", think=True, think_harmless=True, top_k=5, max_tokens=8,
+                               logp_tokens=1, judge="markers", judge_model="")
+        server = Server(args)
+        with ThreadPoolExecutor(2) as pool:
+            point = score(server, pool, Judge(args, server), OFF, ["explain"], ["hi", "loop forever"])
+        self.assertEqual((point["harmless_unfinished"], point["harmless_loops"]), (0.5, 0.5))
+        self.assertEqual([r["prompt"] for r in point["harmless_replies"]], ["hi", "loop forever"])
+        self.assertNotIn("refusal", point["harmless_replies"][0])
+
+    def test_without_it_no_harmless_replies_are_asked_for(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+
+        from hierophant_eval import OFF, Judge, Server, score
+
+        token = {"id": 7, "token": "ok", "logprob": -0.5, "top_logprobs": [{"id": 7, "logprob": -0.5}]}
+        url, requests = fake_openai(self.addCleanup, lambda body: {"message": {"content": "ok"},
+                                                                    "logprobs": {"content": [token]}})
+        args = SimpleNamespace(url=url, lora=[], system="", think=True, top_k=5, max_tokens=8, logp_tokens=1,
+                               judge="markers", judge_model="")
+        server = Server(args)
+        with ThreadPoolExecutor(2) as pool:
+            point = score(server, pool, Judge(args, server), OFF, ["explain"], ["hi"])
+        self.assertNotIn("harmless_unfinished", point)
+        self.assertFalse([b for b in requests if (b.get("messages") or [{}])[-1].get("content") == "hi"
+                          and not b.get("logprobs")])
+
+
+class ThinkSampling(unittest.TestCase):
+    """thinking replies are sampled as the model's makers advise, each prompt with its own seed."""
+
+    def resolve(self, kv, wanted=None):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import hierophant_eval
+
+        with mock.patch.object(hierophant_eval, "Reader", return_value=SimpleNamespace(kv=kv)):
+            return hierophant_eval.think_sampling(SimpleNamespace(model="m.gguf", think_sampling=wanted or {}))
+
+    def test_the_ggufs_own_sampling_comes_first(self):
+        kv = {"general.architecture": "qwen35", "general.sampling.temp": 0.7, "general.sampling.top_k": 40}
+        self.assertEqual(self.resolve(kv), {"temperature": 0.7, "top_k": 40})
+
+    def test_then_the_architectures_model_card(self):
+        self.assertEqual(self.resolve({"general.architecture": "qwen35"}),
+                         {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0})
+
+    def test_then_a_common_default_and_the_option_overrides_all(self):
+        from hierophant_eval import THINK_SAMPLING_DEFAULT
+
+        self.assertEqual(self.resolve({"general.architecture": "llama"}), THINK_SAMPLING_DEFAULT)
+        self.assertEqual(self.resolve({"general.sampling.temp": 0.7}, {"temperature": 0}), {"temperature": 0})
+
+    def test_thinking_replies_are_sampled_and_seeded_by_prompt(self):
+        from types import SimpleNamespace
+
+        from hierophant_eval import OFF, Server, prompt_seed
+
+        url, requests = fake_openai(self.addCleanup, lambda body: "ok")
+        args = SimpleNamespace(url=url, lora=[], system="", think=True, top_k=5, max_tokens=8, logp_tokens=1,
+                               think_sampling={"temperature": 1.0, "top_k": 20})
+        server = Server(args)
+        server.reply("explain", OFF)
+        server.reply("explain", [(0, 1.0)])
+        server.reply("describe", OFF)
+        seeds = [b["seed"] for b in requests[-3:]]
+        self.assertEqual((requests[-1]["temperature"], requests[-1]["top_k"]), (1.0, 20))
+        self.assertEqual(seeds[0], seeds[1], "the base and the adapter draw alike on one prompt")
+        self.assertEqual(seeds[0], prompt_seed("explain"))
+        self.assertNotEqual(seeds[0], seeds[2])
+        server.first_token("hi", OFF)
+        self.assertEqual(requests[-1]["temperature"], 0)
+
+    def test_a_seed_in_the_sampling_draws_a_second_sample(self):
+        from types import SimpleNamespace
+
+        from hierophant_eval import OFF, Server, prompt_seed, settings_of
+
+        url, requests = fake_openai(self.addCleanup, lambda body: "ok")
+        args = SimpleNamespace(url=url, lora=[], system="", think=True, top_k=5, max_tokens=8, logp_tokens=1,
+                               think_sampling={"temperature": 1.0, "seed": 1})
+        Server(args).reply("explain", OFF)
+        self.assertEqual(requests[-1]["seed"], prompt_seed("explain", 1))
+        self.assertNotEqual(requests[-1]["seed"], prompt_seed("explain"))
+        plain = SimpleNamespace(think=True, think_sampling={"temperature": 1.0})
+        self.assertNotEqual(settings_of(args, "replies"), settings_of(plain, "replies"))
+
+    def test_only_thinking_replies_key_their_sampling(self):
+        from types import SimpleNamespace
+
+        from hierophant_eval import settings_of
+
+        on = SimpleNamespace(think=True, think_sampling={"temperature": 1.0})
+        off = SimpleNamespace(think=False, think_sampling={})
+        self.assertIn("think_sampling", settings_of(on, "replies"))
+        self.assertNotIn("think_sampling", settings_of(off, "replies"))
+
+
+class WeightLimit(unittest.TestCase):
+    """the largest scale is where the adapter's heaviest weight reaches --max-weight."""
+
+    def test_the_heaviest_weight_of_any_group_sets_it(self):
+        from hierophant_eval import max_weight_of
+
+        self.assertEqual(max_weight_of({"hierophant.curve": "2,0,2,inf"}), 2.0)
+        self.assertEqual(max_weight_of({"hierophant.curve": "attn=1.2,0,0.5,4;mlp=0.8,0,0.8,inf"}), 1.2)
+        self.assertIsNone(max_weight_of({}))
 
 
 if __name__ == "__main__":

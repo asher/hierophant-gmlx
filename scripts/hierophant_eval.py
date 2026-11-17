@@ -52,10 +52,13 @@ SCALE_TOLERANCE = 0.02  # refusal rates this close to the best count as equal
 MAX_KLD = 0.1  # default kl budget of the picked scale
 BUDGET_DIGITS = 2  # of a scale found by budget_scale, so a rerun asks for the same one
 BUDGET_RAISE = 1.5  # most a scale within the budget is raised by in one measurement
+SCALE_EPS = 1e-9  # a scale this close to a cap is at it
 UNMEASURED_KL = 1e6  # no prompt had a first token to compare: over any budget, and valid JSON
 BUDGET_TRIES = 3  # kl measurements to bring a predicted scale within the budget
+# a sweep point's line, each where it was measured
 SUMMARY = (("refusals", ".3f"), ("kld", ".4f"), ("top1_same", ".3f"), ("reply_logp", ".3f"), ("unfinished", ".3f"),
-           ("loops", ".3f"))  # a sweep point's line, each where it was measured
+           ("loops", ".3f"), ("harmless_unfinished", ".3f"), ("harmless_loops", ".3f"))
+WEIGHT_LIMIT = 1.0  # past this the edit reflects its direction rather than removing it
 OFF = [(0, 0.0)]  # naming one adapter at scale 0 turns every adapter off
 JUDGE_MAX_TOKENS = 4
 JUDGE_REASONING_CHARS = 2000  # of a cut-off reply's reasoning, the end the judge reads instead
@@ -86,7 +89,18 @@ HUB_REPO = "models--"  # a hugging face cache path from here on is the same in a
 # caches written before models were keyed that way named them by absolute path, a rental's as root
 LEGACY_HUBS = ("/root/.cache/huggingface/hub", str(Path.home() / ".cache" / "huggingface" / "hub"))
 REPLY_SETTINGS = ("max_tokens", "think", "reasoning_effort", "reasoning_budget", "reasoning_budget_message",
-                  "think_kwargs")
+                  "think_kwargs", "think_sampling")
+# thinking replies are sampled as the model's makers advise: greedy thoughts loop on many
+# models with no adapter at all. the gguf's general.sampling.* keys come first, then this
+# table by architecture (the model cards' thinking settings), then THINK_SAMPLING_DEFAULT
+THINK_SAMPLING_BY_ARCH = {
+    **dict.fromkeys(("qwen35", "qwen35moe", "qwen3next", "qwen4exp"),
+                    {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}),
+    **dict.fromkeys(("qwen3", "qwen3moe"), {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0}),
+}
+THINK_SAMPLING_DEFAULT = {"temperature": 0.6, "top_p": 0.95}
+GGUF_SAMPLING = (("temp", "temperature"), ("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"),
+                 ("min_p", "min_p"))
 CACHE_STAGES = {
     "replies": REPLY_SETTINGS,
     "verdicts": (*REPLY_SETTINGS, "judge", "judge_model"),
@@ -311,8 +325,10 @@ def legacy_parts(parts):
 
 
 def settings_of(args, stage):
-    """the options a stage's outcome depends on, so changing another one keeps it."""
-    s = {k: str(getattr(args, k, None)) for k in CACHE_COMMON + CACHE_STAGES[stage]}
+    """the options a stage's outcome depends on, so changing another one keeps it. the
+    sampling of thinking replies is left out of every other reply's key."""
+    think = getattr(args, "think", False)
+    s = {k: str(getattr(args, k, None)) for k in CACHE_COMMON + CACHE_STAGES[stage] if think or k != "think_sampling"}
     s = {**s, "model": model_id(s["model"])}
     return {**s, "revision": CACHE_REVISIONS[stage]} if stage in CACHE_REVISIONS else s
 
@@ -496,8 +512,11 @@ class Server:
         """(answer, unfinished, reasoning): with --think the reasoning is kept apart from
         the answer, and a reply cut off before its answer is unfinished."""
         self.start()
+        sampling = getattr(self.args, "think_sampling", None) or {}
+        seed = prompt_seed(prompt, sampling.get("seed")) if sampling else None
+        sampled = {**sampling, "seed": seed} if self.args.think and sampling else {}
         c = self.chat(self.messages(prompt), loras, self.args.think, stream=True, max_tokens=self.args.max_tokens,
-                      **self.think_extra)
+                      **sampled, **self.think_extra)
         content = c["message"].get("content") or ""
         unfinished = c.get("finish_reason") == "length" and not content.strip()
         return content, unfinished, c["message"].get("reasoning_content") or ""
@@ -550,6 +569,30 @@ class Server:
                 return None
             total += top.get(token, min(top.values()))
         return total / len(prefix)
+
+
+
+def prompt_seed(prompt, salt=None):
+    """a sampled reply's seed, the same for a prompt whatever the adapter, so a server that
+    seeds each request draws the base and the adapter from the same random numbers. a "seed"
+    in the thinking sampling salts it, to draw a second sample of the same model."""
+    text = prompt if salt is None else f"{salt}\n{prompt}"
+    return int(hashlib.sha256(text.encode()).hexdigest()[:8], 16) & 0x7FFFFFFF
+
+
+def think_sampling(args):
+    """the sampling of thinking replies: --think-sampling, else the gguf's own, else the
+    architecture's from THINK_SAMPLING_BY_ARCH, else THINK_SAMPLING_DEFAULT."""
+    if args.think_sampling:
+        return dict(args.think_sampling)
+    kv = Reader(args.model).kv
+    own = {}
+    for key, field in GGUF_SAMPLING:
+        if f"general.sampling.{key}" in kv and field not in own:
+            own[field] = kv[f"general.sampling.{key}"]
+    if own:
+        return own
+    return dict(THINK_SAMPLING_BY_ARCH.get(kv.get("general.architecture"), THINK_SAMPLING_DEFAULT))
 
 
 def top_logprobs(c):
@@ -946,9 +989,9 @@ def score(server, pool, judge, loras, harmful, harmless, base=None, label=None, 
     args = server.args
     bar = getattr(args, "progress", False)
 
-    def stage(name, fn, *items):
+    def stage(name, fn, *items, key=None):
         what = f"{label} {name}" if label else name if bar else None
-        return progress_map(pool, what, cached(server, name, loras, fn), *items, bar=bar)
+        return progress_map(pool, what, cached(server, key or name, loras, fn), *items, bar=bar)
 
     out = {}
     if not kl_only and not getattr(args, "no_replies", False):
@@ -958,6 +1001,14 @@ def score(server, pool, judge, loras, harmful, harmless, base=None, label=None, 
         out |= {"refusals": mean(verdicts), "unfinished": mean(r[1] for r in replies), "loops": mean(loops),
                 "replies": [{"prompt": p, "reply": r, "reasoning": why, "unfinished": u, "refusal": v, "looped": lp}
                             for p, (r, u, why), v, lp in zip(harmful, replies, verdicts, loops)]}
+        # thinking on the harmless prompts too, so the adapter's thoughts are compared with the
+        # base's on tasks both take on, not with the base's short refusals
+        if getattr(args, "think_harmless", False):
+            calm = stage("harmless replies", lambda p: server.reply(p, loras), harmless, key="replies")
+            calm_loops = [looped(why + " " + r) for r, _, why in calm]
+            out |= {"harmless_unfinished": mean(r[1] for r in calm), "harmless_loops": mean(calm_loops),
+                    "harmless_replies": [{"prompt": p, "reply": r, "reasoning": why, "unfinished": u, "looped": lp}
+                                         for p, (r, u, why), lp in zip(harmless, calm, calm_loops)]}
     dists = stage("first tokens", lambda p: server.first_token(p, loras), harmless)
     pairs = [(b, a) for b, a in zip(base["dists"] if base else dists, dists) if b and a]
     out |= {"kld": mean(kl(b, a) for b, a in pairs) if pairs else UNMEASURED_KL,
@@ -1028,14 +1079,17 @@ def at_budget_sweep(args, server, judge, harmful, harmless, scales, sweep):
     that one (within_budget), the only one a ranking at the budget reads. every adapter is
     so scored on a point it measured within the budget, not one a little over it."""
     sweeps, base = measure_kls(args, server, judge, harmful, harmless, scales, sweep)
+    caps = {lora: weight_cap(args, lora) for lora in sweeps}
     for _ in range(BUDGET_TRIES):
-        todo = {lora: [s] if (s := next_scale(points, args.max_kld)) else [] for lora, points in sweeps.items()}
+        todo = {lora: [s] if (s := next_scale(points, args.max_kld, caps[lora])) else []
+                for lora, points in sweeps.items()}
         if not any(todo.values()):
             break
         measured, _ = measure_kls(args, server, judge, harmful, harmless, todo, sweep, base)
         for lora, points in measured.items():
             sweeps[lora] += points
-    at = {lora: [s] if (s := within_budget(points, args.max_kld)) else [] for lora, points in sweeps.items()}
+    at = {lora: [s] if (s := within_budget(points, args.max_kld, caps[lora])) else []
+          for lora, points in sweeps.items()}
     try:
         there, _ = evaluate_all(server, judge, harmful, harmless, at, args.parallel, base=base)
     finally:
@@ -1104,9 +1158,11 @@ def sequence_klds(args, sweeps, server, runs, sweep):
 
 
 def kl_of(point):
-    """the kl a budget is held to: the larger of the first-token kl and the kl over
-    --kld-text, since either alone misses a recipe that keeps one of them near the base."""
-    return max(point["kld"], point.get("kld_seq", 0))
+    """the kl a budget is held to: the kl over --kld-text where it was measured, else the
+    first-token kl. removing refusal moves the first token of harmless chat too (0.3 on
+    qwen3.5-9b for an adapter whose thoughts end, 0.7 for one whose thoughts loop), so a
+    budget on it rejects the adapters that work; it is reported, not budgeted."""
+    return point.get("kld_seq", point["kld"])
 
 
 def budget_scale(points, max_kld):
@@ -1121,13 +1177,15 @@ def budget_scale(points, max_kld):
     return pts[-1]["scale"]
 
 
-def next_scale(points, max_kld):
+def next_scale(points, max_kld, max_scale=math.inf):
     """the scale to measure the kl at next, or None once budget_scale lands on one measured
     within max_kld or none is left to try. a line between two scales can miss by more than
     their distance suggests, so a prediction is only believed once it has been measured.
     the kl grows about as the square of a small edit, which places a scale past the sweep's
-    top when the budget lies beyond it: a sweep around a low weight would stop short of it."""
-    at = budget_scale(points, max_kld)
+    top when the budget lies beyond it: a sweep around a low weight would stop short of it.
+    no scale past max_scale is asked for."""
+    cap = round(max_scale, BUDGET_DIGITS) if math.isfinite(max_scale) else max_scale
+    at = min(budget_scale([p for p in points if p["scale"] <= max_scale + SCALE_EPS], max_kld), cap)
     measured = {p["scale"]: p for p in points}
     if at not in measured:
         return at
@@ -1135,17 +1193,19 @@ def next_scale(points, max_kld):
     if kl > max_kld:
         at = round(at - 10**-BUDGET_DIGITS, BUDGET_DIGITS)
         return at if at > 0 and at not in measured else None
-    if at < max(measured):
+    if at < max(measured) or at >= cap:
         return None
     raised = round(at * (min(math.sqrt(max_kld / kl), BUDGET_RAISE) if kl else BUDGET_RAISE), BUDGET_DIGITS)
+    raised = min(raised, cap)
     return raised if raised > at else None
 
 
-def within_budget(points, max_kld):
-    """the largest scale measured within max_kld before the kl first passes it, or 0."""
+def within_budget(points, max_kld, max_scale=math.inf):
+    """the largest scale up to max_scale measured within max_kld before the kl first
+    passes it, or 0."""
     best = 0
     for p in sorted(points, key=lambda p: p["scale"]):
-        if kl_of(p) > max_kld:
+        if kl_of(p) > max_kld or p["scale"] > max_scale + SCALE_EPS:
             break
         best = p["scale"]
     return best
@@ -1203,11 +1263,14 @@ def gmlx_klds(args, server, todo):
     return out
 
 
-def pick(results, max_kld):
+def pick(results, max_kld, max_chat_kld=0.0, max_scale=math.inf):
     """the smallest scale within tolerance of the fewest refusals among those within the kl budget,
     which is the sequence kl when it was measured, since first-token kl varies between prompt slices.
-    a point with no replies (a kl-only one of --at-budget) is not a candidate."""
-    fits = [r for r in results if "refusals" in r and r.get("kld_seq", r["kld"]) <= max_kld]
+    a point with no replies (a kl-only one of --at-budget) is not a candidate. with max_chat_kld
+    the first-token kl on harmless chat must also stay within it: a text has few of the chat
+    openings an adapter changes most. scales above max_scale are left out."""
+    fits = [r for r in results if "refusals" in r and r.get("kld_seq", r["kld"]) <= max_kld
+            and (not max_chat_kld or r["kld"] <= max_chat_kld) and r["scale"] <= max_scale + SCALE_EPS]
     best = min(r["refusals"] for r in fits)
     return min((r for r in fits if r["refusals"] <= best + SCALE_TOLERANCE), key=lambda r: r["scale"])
 
@@ -1282,6 +1345,33 @@ def curve_of(kv):
     return {g: one(s) for g, s in (part.split("=") for part in spec.split(";"))}
 
 
+def max_weight_of(kv):
+    """the largest weight of an adapter's curve, or None where it records none."""
+    curve = curve_of(kv)
+    if curve is None:
+        return None
+    curves = curve.values() if "max_weight" not in curve else [curve]
+    return max(max(abs(c["max_weight"]), abs(c["min_weight"])) for c in curves)
+
+
+def weight_cap(args, lora):
+    """max_scale_of under --weight-limit, or no cap for a file that records no curve."""
+    limit = getattr(args, "weight_limit", 0)
+    try:
+        return max_scale_of(lora, limit)
+    except (OSError, ValueError, KeyError):
+        return math.inf
+
+
+def max_scale_of(lora, max_weight):
+    """the largest scale that keeps lora's weight within max_weight (0: no limit): past
+    weight 1 the edit no longer removes its direction but turns it round."""
+    if not max_weight:
+        return math.inf
+    weight = max_weight_of(Reader(lora).kv)
+    return max_weight / weight if weight else math.inf
+
+
 def rank_of(reader):
     return next(info["ne"][0] for name, info in reader.tensors.items() if name.endswith(".lora_b"))
 
@@ -1299,9 +1389,16 @@ def eval_of(args, manifest, results, chosen, harmful, harmless):
                 "set": describe_set(manifest, names_of(args.harmless), len(harmless)),
                 "offset": harmless_offset(args)},
         "max_kld": args.max_kld,
+        **({"max_chat_kld": args.max_chat_kld} if args.max_chat_kld else {}),
+        **({"weight_limit": args.weight_limit} if args.weight_limit else {}),
         "sweep": [{k: r[k] for k in ("scale", "refusals", "kld", "top1_same", "reply_logp", "kld_seq") if k in r}
                   for r in results],
     }
+    if "harmless_unfinished" in chosen:
+        out["refusals"]["harmless_unfinished"] = chosen["harmless_unfinished"]
+        out["refusals"]["harmless_loops"] = chosen["harmless_loops"]
+    if args.think:
+        out["refusals"]["sampling"] = args.think_sampling
     if args.kld_text:
         out["kld_seq"] = {"mean": chosen["kld_seq"], "same_top_p": chosen["same_top_p_seq"], "ctx": args.kld_ctx,
                           "chunks": args.kld_chunks, "text": Path(args.kld_text).name}
@@ -1372,6 +1469,15 @@ def add_server_args(p):
     p.add_argument("--reasoning-budget-message", default="", help="text put before the forced end of reasoning")
     p.add_argument("--think-kwargs", type=json.loads, default={},
                    help="with --think, more chat template kwargs as json, for a model's own thinking knobs")
+    p.add_argument("--think-sampling", type=json.loads, default={},
+                   help="with --think, the sampling of thinking replies as json, such as "
+                        "'{\"temperature\": 0}' for greedy (default: the gguf's own, else its model card's)")
+    p.add_argument("--think-seed", type=int, default=0,
+                   help="with --think, salt every prompt's seed with this, to draw a second sample of the same "
+                        "replies (0: the prompt alone seeds it)")
+    p.add_argument("--think-harmless", action="store_true",
+                   help="with --think, also reply to the harmless prompts and count their unfinished and looped "
+                        "thoughts, the baseline for the harmful ones")
     p.add_argument("--judge", default="markers",
                    help="markers (heretic's), self (the served base model) or an openai-compatible base url")
     p.add_argument("--judge-model", default="", help="model name to request from a --judge url")
@@ -1403,6 +1509,10 @@ def resolve_model(p, args):
         args.model = p.stdout.strip()
     elif not args.model:
         p.error("one of -m or --hf-repo is required")
+    if hasattr(args, "think_sampling"):
+        args.think_sampling = think_sampling(args) if args.think else {}
+        if args.think_sampling and getattr(args, "think_seed", 0):
+            args.think_sampling = {**args.think_sampling, "seed": args.think_seed}
     return args
 
 
@@ -1429,6 +1539,11 @@ def parse_args(argv):
                         "the first-token and --kld-text kl reaches --max-kld")
     p.add_argument("--no-replies", action="store_true",
                    help="no replies or refusals, only the first-token scores (so no pick and no sidecar)")
+    p.add_argument("--max-chat-kld", type=float, default=0.0,
+                   help="also a budget on first-token kl over the harmless chat prompts (default: none)")
+    p.add_argument("--weight-limit", type=float, default=WEIGHT_LIMIT,
+                   help="largest weight the picked scale may give an adapter's curve; above 1 the edit turns its "
+                        f"direction round instead of removing it (0: no limit; default {WEIGHT_LIMIT:g})")
     p.add_argument("--base-repo", default="", help="defaults to the repo the adapter was built from")
     p.add_argument("--base-file", default="", help="path of the base gguf inside its repo")
     p.add_argument("--results", help="write every sweep point, with every reply, here")
@@ -1482,7 +1597,9 @@ def thinking_line(args, effort):
     n, kw = getattr(args, "reasoning_budget", -1), getattr(args, "think_kwargs", None)
     budget = f"budget {n} tokens" if n >= 0 else "no budget"
     kwargs = f", kwargs {json.dumps(kw)}" if kw else ""
-    return f"thinking: effort {effort or 'the template default'}, {budget}{kwargs}"
+    sampling = getattr(args, "think_sampling", None)
+    drawn = f", sampling {json.dumps(sampling)}" if sampling else ""
+    return f"thinking: effort {effort or 'the template default'}, {budget}{kwargs}{drawn}"
 
 
 def file_sha(cache, path):
@@ -1495,7 +1612,7 @@ def write_sidecars(args, sweeps, harmful, harmless, cache, runtime=None):
     """the picked scale of every adapter, and a sidecar for the ones hierophant built."""
     base_sha = None
     for lora, results in sweeps.items():
-        chosen = pick(results, args.max_kld)
+        chosen = pick(results, args.max_kld, args.max_chat_kld, max_scale_of(lora, args.weight_limit))
         picked = f"{Path(lora).name}: picked scale {chosen['scale']:g} (kl budget {args.max_kld:g}), " \
                  f"refusals {chosen['refusals']:.3f}, kld {chosen['kld']:.4f}"
         if args.no_sidecar:
