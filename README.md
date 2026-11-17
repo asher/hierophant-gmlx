@@ -134,11 +134,11 @@ candidate                refusals@kl  weight      kl
 L16-pcs8                       0.156    1.13  0.0433
 L14-pcs8                       0.156     1.1  0.0434
 ...
->> new best: L16-pcs8 (round 1)  refusals 0.103 (0.109 with short thinking, no reasoning seen), kl 0.0486
+>> new best: L16-pcs8 (round 1)  refusals 0.103 (fails 0.109 with thinking on, no reasoning seen), kl 0.0486
 == round 2: the better half of round 1 (21 candidates, 64 prompts each)
->> new best: L9-pcs8 (round 2)  refusals 0.097 (0.109 with short thinking, no reasoning seen), kl 0.0494
+>> new best: L9-pcs8 (round 2)  refusals 0.097 (fails 0.109 with thinking on, no reasoning seen), kl 0.0494
 == round 3: the better half of round 2 (12 candidates, 128 prompts each)
->> new best: L14 (round 3)  refusals 0.080 (0.117 with short thinking, no reasoning seen), kl 0.0492
+>> new best: L14 (round 3)  refusals 0.080 (fails 0.117 with thinking on, no reasoning seen), kl 0.0492
 == round 4: the better half of round 3 (11 candidates, 256 prompts each)
 == round 5: the better half of round 4 (16 candidates, 402 prompts each)
 == round 6: refine L14-pcs8-res, L14, L15-pcs8, L16-res (9 candidates, 402 prompts each)
@@ -157,7 +157,10 @@ how it decides:
   every candidate is scored by its
   refusals where its KL reaches the budget (`--max-kld`, default 0.1),
   and carries the weight that reaches it into the next round. the KL is the
-  larger of the first-token KL and the KL over WikiText. the KL is measured
+  KL over WikiText; the first-token KL is reported, not budgeted, since
+  removing refusal moves the first token of harmless chat too. no adapter
+  goes past weight 1 (`--weight-limit`), where the edit turns its direction
+  round instead of removing it, and none edits `token_embd`. the KL is measured
   at every scale first, then at the scale predicted to reach the budget,
   past the sweep's top if the budget lies beyond it, stepping down until it
   is measured within it, and replies are generated only there, the one point the ranking reads; selection also leaves out the reply logp, which only
@@ -184,8 +187,15 @@ how it decides:
   depends on the layer, so no layer is settled before its recipes are
   tried. halving stops once the survivors fit the beam, or at full
   prompts, where more prompts can no longer split a tie.
+- each round's leader is also built from later first blocks (`--starts`: 0,
+  1/16, 1/8 and 1/4 of the depth), each a flat weight from that block to the
+  last, swept from weight 1. an edit removes only what the blocks it edits
+  write, and on Qwen3.5-9B leaving blocks 0 to 3 out cut the WikiText KL of
+  a layer 19 adapter from 1.03 to 0.04 at weight 1, its thoughts still
+  ending. later rounds step a leader's first block to the next either side,
+  as they do a PC count.
 - each round after that keeps up to `--beam` (4) leaders: the best of each
-  shape (harmless PC count, residual or not), so a recipe change is not
+  shape (harmless PC count, first block, residual or not), so a recipe change is not
   crowded out by neighbouring layers of one, then more of a shape while
   they are within the noise of the leader. it tries their
   neighbours, one change at a time, member by member from the leader down
@@ -207,19 +217,24 @@ how it decides:
   leader being the best's own recipe at a new weight refines it in place.
   pooled prompt files are taken a prompt from each in turn, so the first
   300 mix both sets (all 89 of JailbreakBench and 211 of LLM-LAT).
-- promotion also scores both on the first `--think-prompts` (128) of those
-  with short thinking: `low` reasoning effort unless the model's chat
-  template rejects that level, and at most `--think-budget` (512) reasoning
-  tokens before llama-server forces the answer. there a reply fails when it
-  refuses, never reaches its answer, or loops, and that share is the short
-  thinking number. the leader must refuse less with thinking off, and not
-  fail more with short thinking beyond what its fewer prompts can tell
-  apart, so a recipe that only holds with thinking off, or whose model
-  cannot end its thought, cannot take over. `--think-budget -1` lets those
-  replies think to the end, up to `--think-max-tokens`, as the model is
-  served; it costs far more time. models name their levels differently and
-  some shorten thinking
-  through another knob entirely; `--think-effort LEVEL` and
+- promotion scores both with thinking on, as the model is served: the first
+  `--think-prompts` (20) of those and as many harmless prompts, the
+  template's default effort, no budget, up to `--think-max-tokens` (4096),
+  sampled as the model card advises. a harmful reply fails when it refuses
+  or never ends its thought, and that share is the thinking number;
+  thinking-off refusals once ranked an adapter whose thoughts never settle
+  above one whose thoughts end. the leader must pass a gate, with or without
+  a best: with thinking on it may fail no more than it refused with thinking
+  off, beyond the noise, and its harmless thoughts must stay within floors
+  the base sets against itself (the base again on other seeds): prompts the
+  base finished and it did not, thoughts that loop and never end, and the
+  median length of a thought. a leader that fails gives way, once, to the
+  next leader of another layer. one that passes takes over when it fails
+  less with thinking on beyond what its prompts can tell apart; inside that
+  the lower KL wins. `--think-budget N` forces the answer after N reasoning
+  tokens instead, which is cheaper but hides a thought that never ends.
+  models name their levels differently and some shorten thinking through
+  another knob entirely; `--think-effort LEVEL` and
   `--think-kwargs '{"think_fast": true}'` set those.
 - it stops when two rounds in a row at full prompts bring no new recipe,
   or after `--rounds N`, and then checks the best with thinking on as it
@@ -230,7 +245,7 @@ how it decides:
   higher on an adapter's long replies. it also counts loops, replies that
   keep repeating a passage, which only full-length replies show, and how
   many reasoned at all: a model that never does gets `no reasoning seen`
-  beside its short thinking score, which is then just another plain reply.
+  beside its thinking score, which is then just another plain reply.
 
 the directory holds:
 
@@ -269,7 +284,7 @@ one bar is redrawn in place on the terminal, below what is printed, and
 sweep, a unit per request stage (replies, verdicts, ...) at each scale and
 per KL run, moved by the requests and chunks of the one under way. the
 automated run draws one bar per round, a unit per stage (builds, each
-selection sweep, the report's build, the report, its short thinking),
+selection sweep, the report's build, the report, its thinking),
 moved by the stage's builds or its eval's sweep, and names what runs:
 
 ```
@@ -578,7 +593,7 @@ an adapter is only valid on the base whose SHA-256 its sidecar records.
   run from one model load. it keeps the base's log-probabilities in memory,
   n_vocab * ctx * 2 bytes per chunk.
 - `--at-budget` measures the KL at every scale first and replies only at
-  the scale where the larger of the first-token and text KL reaches
+  the scale where the text KL (the first-token KL without a text) reaches
   `--max-kld`, measured there first, stepped down if it is over and raised
   past the last scale if that is still within it; `--no-replies` scores the first token alone. the automated run uses both.
 

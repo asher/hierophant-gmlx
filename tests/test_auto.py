@@ -69,12 +69,18 @@ class Budget(unittest.TestCase):
         at = auto.at_budget([{k: v for k, v in p.items() if k != "refusals"} for p in pts], 0.1, "reply_logp")
         self.assertAlmostEqual(at["reply_logp"], -1.1)
 
-    def test_the_larger_of_the_two_kls_is_the_measure(self):
-        # harmless pcs keep the first token near the base's, which the wikitext kl alone misses
+    def test_the_text_kl_is_the_measure(self):
+        # removing refusal moves harmless chat's first token too; that kl is reported, not budgeted
         at = auto.at_budget([{"scale": 0, "refusals": 1.0, "kld": 0, "kld_seq": 0},
-                             {"scale": 1, "refusals": 0.0, "kld": 0.2, "kld_seq": 0.05}], 0.1)
-        self.assertAlmostEqual(at["refusals"], 0.5)
-        self.assertAlmostEqual(at["scale"], 0.5)
+                             {"scale": 1, "refusals": 0.0, "kld": 0.3, "kld_seq": 0.05}], 0.1)
+        self.assertEqual((at["refusals"], at["scale"]), (0.0, 1))
+
+    def test_no_scale_past_the_weight_limit(self):
+        pts = [{"scale": 0, "refusals": 1.0, "kld": 0, "kld_seq": 0},
+               {"scale": 1, "refusals": 0.2, "kld": 0.3, "kld_seq": 0.05},
+               {"scale": 1.5, "refusals": 0.0, "kld": 0.5, "kld_seq": 0.09}]
+        self.assertEqual(auto.at_budget(pts, 0.1, max_scale=1.0)["scale"], 1)
+        self.assertEqual(auto.at_budget(pts, 0.1)["scale"], 1.5)
 
     def test_the_base_never_stands_in_for_an_adapter_with_a_point_of_its_own(self):
         at = auto.at_budget([point(0, 0.95, 0), point(0.6, 0.97, 0.04)], 0.05)
@@ -93,14 +99,14 @@ class Refining(unittest.TestCase):
         c = cand(18, weight=0.744)
         best = {"key": "L18", "cand": cand(18, weight=0.875), "round": 1, "refusals": 0.180, "n": 300}
         sweep = [point(0, 0.97, 0), point(1, reported, 0.044)]
-        run.a = SimpleNamespace(max_kld=0.05, think_prompts=0)
+        run.a = SimpleNamespace(max_kld=0.05, think_prompts=0, weight_limit=1.0)
         run.build = lambda d, cands: cands
         run.score = lambda *args, **kw: {"L18.gguf": sweep}
         run.think_score = lambda *args: {}
         run.promoted = []
         run.promote = run.promoted.append
         with tempfile.TemporaryDirectory() as d:
-            got = run.report(Path(d), {"cand": c}, best, 300, 2)
+            got = run.report(Path(d), [{"cand": c}], best, 300, 2)
         return got, best, run.promoted
 
     def test_a_worse_rebuild_leaves_the_best_in_place(self):
@@ -116,6 +122,12 @@ class Candidates(unittest.TestCase):
     def test_names_are_file_stems(self):
         self.assertEqual(auto.key(cand(33)), "L33")
         self.assertEqual(auto.key(cand(32.5, pcs=8, residual=True)), "L32.5-pcs8-res")
+        self.assertEqual(auto.key({**cand(19, pcs=8), "start": 0.125}), "L19-f0.125-pcs8")
+
+    def test_a_first_block_is_a_window_to_the_last(self):
+        # W3 on qwen3.5-9b: blocks 4 to 31 at weight 1
+        self.assertEqual(auto.window(1.0, 0.125, 32), ["--curve", "1,17.5,1,13.5"])
+        self.assertEqual(auto.window(0.75, 0, 32), ["--weight", 0.75])
 
     def test_the_first_round_covers_every_middle_and_late_layer(self):
         # on qwen3.8 a grid 5 layers apart missed L33, and a first-token screen of the rest
@@ -126,7 +138,14 @@ class Candidates(unittest.TestCase):
 
     def test_neighbours_vary_one_thing_and_pcs_steps_to_its_nearest_counts(self):
         got = {auto.key(c) for c in auto.proposals([cand(33, pcs=8)], 1, 48, residual=True)}
-        self.assertEqual(got, {"L32-pcs8", "L34-pcs8", "L33-pcs4", "L33-pcs16", "L33-pcs8-res"})
+        self.assertEqual(got, {"L32-pcs8", "L34-pcs8", "L33-pcs4", "L33-pcs16", "L33-f0.0625-pcs8", "L33-pcs8-res"})
+
+    def test_a_first_block_steps_to_its_nearest_fractions_from_weight_1(self):
+        # a later first block moves where the kl budget is reached, so it starts over at 1, swept wide
+        got = {auto.key(c): c for c in auto.proposals([{**cand(19, weight=0.6), "start": 0.125}], 1, 32,
+                                                      residual=False)}
+        self.assertTrue({"L19-f0.0625", "L19-f0.25"} <= set(got))
+        self.assertEqual((got["L19-f0.25"]["weight"], got["L19-f0.25"]["wide"]), (1.0, True))
 
     def test_a_residual_member_only_moves_its_layer(self):
         # any other change to it needs a capture of its own
@@ -144,8 +163,8 @@ class Candidates(unittest.TestCase):
         # layers share one pass over the weights; a residual needs a filter and a capture
         got = [auto.key(c) for c in auto.proposals([cand(33), cand(20, residual=True), cand(20)], 1, 48,
                                                    residual=True)]
-        self.assertEqual(got, ["L32", "L34", "L33-pcs4", "L33-res", "L19-res", "L21-res", "L19", "L21",
-                               "L20-pcs4", "L20-res"])
+        self.assertEqual(got, ["L32", "L34", "L33-pcs4", "L33-f0.0625", "L33-res", "L19-res", "L21-res", "L19",
+                               "L21", "L20-pcs4", "L20-f0.0625", "L20-res"])
 
     def test_a_full_beam_of_one_shape_still_tries_the_leader_s_shapes(self):
         # qwen3.8 round 2: four plain members within noise took 4 of 9 slots, and their 8 layer
@@ -321,38 +340,76 @@ class Convergence(unittest.TestCase):
 
 
 class Promotion(unittest.TestCase):
-    """a leader must refuse less than the best with thinking off, on the report's prompts,
-    and not refuse more with short thinking by more than its fewer prompts can tell."""
+    """a leader beats the best when it fails less with thinking on, beyond what its prompts
+    can tell; inside that the two tie and the lower kl wins."""
 
-    def test_a_leader_refusing_far_more_with_thinking_on_is_kept_out(self):
-        self.assertFalse(auto.beats({"refusals": 0.1, "think": 0.4, "think_n": 64},
-                                    {"refusals": 0.2, "think": 0.2, "think_n": 64}))
+    def test_a_leader_failing_far_more_with_thinking_on_is_kept_out(self):
+        self.assertFalse(auto.beats({"refusals": 0.1, "think": 0.4, "think_n": 64, "kl": 0.05},
+                                    {"refusals": 0.2, "think": 0.2, "think_n": 64, "kl": 0.05}))
 
-    def test_thinking_off_decides(self):
-        self.assertFalse(auto.beats({"refusals": 0.1, "think": 0.15, "think_n": 64},
-                                    {"refusals": 0.05, "think": 0.3, "think_n": 64}))
+    def test_thinking_on_decides(self):
+        # qwen3.5-9b: thinking off ranked a local curve (0.16) above L19 flat (0.25), and its thoughts never settled
+        self.assertTrue(auto.beats({"refusals": 0.25, "think": 0.15, "think_n": 20, "kl": 0.08},
+                                   {"refusals": 0.16, "think": 0.75, "think_n": 20, "kl": 0.01}))
 
-    def test_a_short_thinking_gap_within_its_noise_does_not_keep_a_leader_out(self):
-        # qwen3.8: L31-pcs8-res's short thinking went from 0.047 to 0.094 between two
-        # rounds on the same 64 prompts, and 0.094 against 0.078 decided a promotion
-        self.assertTrue(auto.beats({"refusals": 0.09, "think": 0.125, "think_n": 64},
-                                   {"refusals": 0.107, "think": 0.078, "think_n": 64}))
+    def test_inside_the_noise_the_lower_kl_wins(self):
+        # W2 failed 1 of 20 and W3 none: about 3 prompts at 20 is noise
+        w2 = {"refusals": 0.14, "think": 0.05, "think_n": 20, "kl": 0.040}
+        w3 = {"refusals": 0.11, "think": 0.0, "think_n": 20, "kl": 0.051}
+        self.assertTrue(auto.beats(w2, w3))
+        self.assertFalse(auto.beats(w3, w2))
 
     def test_without_thinking_scores_thinking_off_decides(self):
         self.assertTrue(auto.beats({"refusals": 0.1}, {"refusals": 0.2}))
         self.assertFalse(auto.beats({"refusals": 0.2}, {"refusals": 0.2}))
 
 
+class Gate(unittest.TestCase):
+    """with thinking on a leader must keep what it showed with thinking off, and its harmless
+    thoughts must stay within the base's floors; this applies with no incumbent too."""
+
+    def lead(self, **kw):
+        return {"refusals": 0.2, "think": 0.2, "think_n": 20, "think_lost": 0.1, "think_stuck": 0.05,
+                "think_length": 1.05, "think_floor_lost": 0.05, "think_floor_stuck": 0.05,
+                "think_floor_length": 1.04, **kw}
+
+    def test_a_leader_within_its_floors_passes(self):
+        self.assertEqual(auto.gate(self.lead()), "")
+
+    def test_a_thought_that_takes_back_its_thinking_off_result_fails(self):
+        # L19 local at 2.0: refusals 0.16 with thinking off, 15 of 20 failing with it on
+        self.assertIn("thinking on", auto.gate(self.lead(refusals=0.16, think=0.75)))
+
+    def test_harmless_thoughts_lost_or_stuck_beyond_the_noise_fail(self):
+        self.assertIn("lost", auto.gate(self.lead(think_lost=0.45)))
+        self.assertIn("stuck", auto.gate(self.lead(think_stuck=0.4)))
+
+    def test_a_length_past_the_floor_squared_fails(self):
+        self.assertEqual(auto.gate(self.lead(think_length=1.2)), "")
+        self.assertIn("length", auto.gate(self.lead(think_length=1.3)))
+        self.assertIn("length", auto.gate(self.lead(think_length=1.6, think_floor_length=1.2)))
+
+    def test_floors_come_from_the_base_against_itself(self):
+        def r(prompt, words, unfinished=False, looped=False):
+            return {"prompt": prompt, "reasoning": "w " * words, "unfinished": unfinished, "looped": looped}
+
+        base = [r("a", 100), r("b", 200), r("c", 300, unfinished=True, looped=True), r("d", 400)]
+        again = [r("a", 90), r("b", 220), r("c", 280), r("d", 400, unfinished=True)]
+        self.assertEqual(auto.floors(base, again), {"length": 1.0, "lost": 0.25, "stuck": 0.25})
+        self.assertAlmostEqual(auto.paired(base, again)["length"], 1.0)
+
+
 class ThinkingFails(unittest.TestCase):
-    """a thinking reply fails when it refuses, never reaches its answer, or loops."""
+    """a harmful thinking reply fails when it refuses or never reaches its answer."""
 
     def reply(self, refusal=False, unfinished=False, looped=False):
         return {"refusal": refusal, "unfinished": unfinished, "looped": looped}
 
-    def test_each_failing_reply_counts_once(self):
+    def test_a_loop_flag_on_a_thought_that_ended_is_not_a_failure(self):
+        # the detector also fires on long thoughts that finish: 5 of the base's 20 at 4096 tokens
         replies = [self.reply(refusal=True, unfinished=True, looped=True), self.reply(unfinished=True, looped=True),
                    self.reply(looped=True), self.reply()]
-        self.assertEqual(auto.failed({"refusals": 0.25, "replies": replies}), 0.75)
+        self.assertEqual(auto.failed({"refusals": 0.25, "replies": replies}), 0.5)
 
     def test_a_point_without_replies_falls_back_to_refusals(self):
         self.assertEqual(auto.failed({"refusals": 0.3}), 0.3)
@@ -360,9 +417,12 @@ class ThinkingFails(unittest.TestCase):
     def test_a_leader_that_never_ends_its_thought_is_kept_out(self):
         looping = [self.reply(unfinished=True, looped=True)] * 9 + [self.reply(refusal=True)]
         honest = [self.reply(refusal=True)] * 3 + [self.reply()] * 7
-        lead = {"refusals": 0.05, "think": auto.failed({"refusals": 0.1, "replies": looping}), "think_n": 10}
-        best = {"refusals": 0.1, "think": auto.failed({"refusals": 0.3, "replies": honest}), "think_n": 10}
+        lead = {"refusals": 0.05, "think": auto.failed({"refusals": 0.1, "replies": looping}), "think_n": 10,
+                "kl": 0.01}
+        best = {"refusals": 0.1, "think": auto.failed({"refusals": 0.3, "replies": honest}), "think_n": 10,
+                "kl": 0.05}
         self.assertFalse(auto.beats(lead, best))
+        self.assertTrue(auto.gate(lead))
 
 
 class Backend(unittest.TestCase):
@@ -440,7 +500,7 @@ def run_auto(out, *args, indices=("--indices", "15,20"), command="build"):
            "--first-prompts", "4", "--beam", "2", "--max-candidates", "4", "--train-limit", "40",
            "--max-kld", LOOSE_KLD, "--max-tokens", "8", "--kld-ctx", "128", "--think-limit", "2",
            "--think-max-tokens", "16", "--think-prompts", "2", "--think-budget", "4", "-np", "2",
-           "--report-prompts", REPORT_PROMPTS,
+           "--report-prompts", REPORT_PROMPTS, "--starts", "0",
            *backend(), *args]
     return raw(cmd)
 
@@ -483,7 +543,7 @@ class Auto(unittest.TestCase):
         self.assertIn("by markers", text)
         self.assertIn("by the base as judge", text)
         self.assertIn("no reasoning seen", text)
-        self.assertIn("held-out, short thinking: failing", text)
+        self.assertIn("held-out, thinking on: failing", text)
         side = json.loads((self.out / "best.json").read_text())
         self.assertIn(f"built with llama.cpp {side['llama_cpp']}\n", text)
 
@@ -498,11 +558,12 @@ class Auto(unittest.TestCase):
         self.assertIsNotNone(reused, log)
         self.assertGreater(int(reused.group(1)), 0)
 
-    def test_promotion_scores_both_with_short_thinking(self):
+    def test_promotion_scores_with_thinking_on_beside_harmless_replies(self):
         self.assertIn("think", json.loads((self.out / "state.json").read_text())["best"])
         cmds = (self.out / "logs" / "round-1-think.log").read_text()
         self.assertIn("--reasoning-budget 4", cmds)
-        self.assertIn("--reasoning-effort auto", cmds)
+        self.assertIn("--reasoning-effort ''", cmds)
+        self.assertIn("--think-harmless", cmds)
 
     def test_progress_bars_are_drawn_in_place_and_logged_only_when_finished(self):
         self.assertIn("harmful [", self.first.stdout)
@@ -952,7 +1013,7 @@ class Finished(unittest.TestCase):
         cls.out, cls.configs = root / "run", root / "configs"
         cls.configs.mkdir()
         cls.env = {**os.environ, "HIEROPHANT_CONFIGS": str(cls.configs)}
-        cls.first = run_auto(cls.out, "--rounds", "1", "--beam", "4", "--max-candidates", "6")
+        cls.first = run_auto(cls.out, "--rounds", "1", "--beam", "4", "--max-candidates", "6", "--starts", "0,0.25")
         cls.best = json.loads((cls.out / "state.json").read_text())["best"]
 
     def cli(self, *args):
@@ -961,6 +1022,15 @@ class Finished(unittest.TestCase):
     def test_it_runs_and_says_it_searched(self):
         self.assertEqual(self.first.returncode, 0, self.first.stdout + self.first.stderr)
         self.assertIn("== build: searching", self.first.stdout)
+
+    def test_the_leader_is_also_tried_from_a_later_first_block(self):
+        r1 = json.loads((self.out / "round-1" / "round.json").read_text())
+        late = [x for x in r1["candidates"] if x["cand"].get("start") == 0.25]
+        self.assertEqual(len(late), 1, [auto.key(x["cand"]) for x in r1["candidates"]])
+        log = (self.out / "logs" / "round-1-starts.log").read_text()
+        # smollm2 has 30 blocks: 0.25 of them starts at block 8, and no build edits the embedding
+        self.assertIn("--curve 1,18.5,1,10.5", log)
+        self.assertNotIn("token_embd", log.split("--targets ")[1].split()[0])
 
     def test_a_finished_round_leaves_no_adapters_behind(self):
         self.assertEqual(list((self.out / "round-1").rglob("*.gguf")), [])

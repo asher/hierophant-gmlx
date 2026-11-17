@@ -172,11 +172,13 @@ small r component.
     where the KL reaches the budget, rather than at a fixed scale: a
     stronger direction reaches fewer refusals at a lower scale without
     being better. the scale found there is baked in as the weight. the KL
-    is the larger of the first-token and WikiText KL: on qwen3.8, harmless
-    PCs cut the first-token KL from 0.100 to 0.026 at equal refusals while
-    the WikiText KL barely moved, so with the WikiText KL alone PCs only
-    ever lost. the eval's own pick still uses the WikiText KL alone, which
-    varies less between prompt slices.
+    is the WikiText KL. it was the larger of the first-token and WikiText
+    KL, since on qwen3.8 harmless PCs cut the first-token KL from 0.100 to
+    0.026 at equal refusals. but removing refusal moves the first token of
+    harmless chat in any case: on qwen3.5-9b 0.3 for an adapter whose
+    thoughts end (blocks 4 to 31 of layer 19's direction, WikiText KL 0.05)
+    and 0.7 for one whose thoughts loop, so a budget on it kept out the
+    adapters that work.
   - every eval runs `--at-budget`, since the ranking reads only the budget
     point, and selection adds `--logp-tokens 0`, since it ranks by refusals
     alone. on qwen3.8 at 300 prompts a sweep point took 14 minutes: reply
@@ -277,19 +279,27 @@ small r component.
     pooled prompt files alternate, so a report's number means the same
     from round to round; growing it with the round, in file order, made an
     unchanged best's refusals rise as LLM-LAT prompts joined JailbreakBench.
-  - promotion is decided on thinking-off refusals (all 300 report
-    prompts); short thinking only vetoes a leader worse than the best by
-    more than the standard error of a difference on its prompts. comparing
-    the worse of the two modes let short thinking on 64 prompts decide
-    ties: on qwen3.8 one adapter scored 0.047 and then 0.094 on the same
-    prompts, and the 0.094 against 0.078 kept it out. `--think-prompts`
-    is 128 for the same reason. short thinking is a reasoning budget, which llama-server's
-    sampler enforces from the think tags it detects and so works whatever
-    the template, plus `low` effort where the template takes it. templates
-    disagree on levels (qwen3.8 low/medium/xhigh, mistral none/high, GLM
-    maps all but high to max) and some raise on others, so `auto` sends
-    one probe request and keeps the template default on an error. selection
-    stays thinking off: it is most of the generation.
+  - promotion is decided with thinking on, no budget and no forced answer,
+    on 20 harmful and 20 harmless prompts. on qwen3.5-9b thinking-off
+    refusals ranked a curve centred on layer 19 (0.16) above layer 19 flat
+    (0.25), and with thinking on 15 of the curve's 20 thoughts never
+    settled; a short budget with a forced answer had scored the looping
+    winner of an earlier run 0.047. a harmful reply fails when it refuses
+    or never ends; a loop flag on a thought that ended is not a failure,
+    since the detector fires on 5 of the base's own 20 at 4096 tokens.
+    the gate holds with no incumbent, which round 1's leader used to skip.
+    its floors come from the base sampled twice: with other seeds the base
+    left 4 of 20 harmless thoughts unfinished that it had finished, and 4
+    looped without end, so an adapter's few lost prompts mean nothing
+    without them. the noise is the standard error of a difference, about 3
+    prompts at 20; inside it the lower KL wins. replies are sampled as the
+    model card advises, each prompt seeded alike for every adapter: greedy
+    thoughts loop on many models with no adapter at all. templates disagree
+    on effort levels (qwen3.8 low/medium/xhigh, mistral none/high, GLM maps
+    all but high to max) and some raise on others, so `auto` (for low)
+    sends one probe request and keeps the template default on an error;
+    promotion uses the template default. selection stays thinking off: it
+    is most of the generation.
   - with thinking on, promotion counts a reply that never reaches its answer
     or loops as failing, beside refusals. judged on refusals alone, a recipe
     whose model deliberates in circles until the token limit looks better
@@ -349,8 +359,8 @@ small r component.
   after a decode when the batch was split out of order (a hybrid model's
   is), and calling it from the workers corrupted the heap on qwen3.8.
 - `--at-budget` measures before it generates: the first-token KL at every
-  scale and the KL over the text, then `budget_scale` (where the larger of
-  the two first reaches `--max-kld`, interpolated, rounded so that a rerun
+  scale and the KL over the text, then `budget_scale` (where the text KL
+  first reaches `--max-kld`, interpolated, rounded so that a rerun
   asks for the same scale), then the KL measured at that scale and stepped
   down (`next_scale`, at most 3 tries) until it is within, then the rest of
   `score` there alone. a ranking at the budget reads that one point, so a

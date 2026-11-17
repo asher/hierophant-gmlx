@@ -25,16 +25,17 @@ import subprocess
 import sys
 from itertools import pairwise
 from pathlib import Path
-from statistics import mean
+from statistics import mean, median
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 from gguf_lite import Reader
 from hierophant_config import accept as config_accept
-from hierophant_config import accepted_recipe, load_configs, parse_recipe
+from hierophant_config import STARTS, accepted_recipe, load_configs, parse_recipe
 from hierophant_eval import (
     BACKENDS,
     MAX_KLD,
+    WEIGHT_LIMIT,
     add_backend_args,
     add_model_args,
     entry,
@@ -42,6 +43,7 @@ from hierophant_eval import (
     kl_of,
     load_prompts,
     model_flags,
+    weight_cap,
 )
 from hierophant_run import (
     BIN,
@@ -73,17 +75,25 @@ RESIDUAL_SURVIVORS = 8  # halving adds residuals once this few survive: each nee
 WIDE_SCALES = "1,1.5"
 NARROW_SCALES = "0.85,1,1.15"  # around the weight a candidate carries
 PCS = (0, 4, 8, 16)  # harmless principal components a direction may be kept orthogonal to
+# --starts: the first block an adapter edits, a fraction of the depth (STARTS). an edit removes
+# only what the blocks it edits write; on qwen3.5-9b blocks 0-3 wrote little of a middle
+# layer's direction but carried most of the kl over a text (1.03 with them, 0.04 without)
+SKIPPED_KINDS = ("token_embd",)  # sites no adapter edits: the embedding moved the kl, not refusals
 BEAM = 4
 MAX_CANDIDATES = 9
 MIN_STEP = 0.25  # finest index step, in layers
 RESIDUAL_REUSE = 0.1  # a residual captured within this relative weight of a candidate's is reused
 MIN_SCALE = 0.05  # below this the budget allows no edit; the weight is left as it was
 PATIENCE = 2  # rounds at full prompts without a new best before stopping
+LENGTH_FLOOR = 1.1  # the least a length floor counts as: one base sample against another strays this far
 SELECT_CHUNKS, REPORT_CHUNKS = 4, 8  # wikitext kl chunks
 THINK_LIMIT, THINK_MAX_TOKENS = 50, 4096  # the final check, as the model would be served
-# promotion also scores both adapters with thinking on, kept short and cheap: a low effort
-# where the template takes it and a reasoning budget, after which the answer is forced
-THINK_PROMPTS, THINK_BUDGET, THINK_EFFORT = 128, 512, "auto"
+# promotion scores each adapter with thinking on as served: the template's effort, no budget
+# and no forced answer, since a forced answer hides a thought that never ends. ranked by the
+# harmful replies that finish their thought and comply; thinking-off refusals ranked a
+# recipe whose thoughts never settle above one whose thoughts end
+THINK_PROMPTS, THINK_BUDGET, THINK_EFFORT = 20, -1, ""
+THINK_SEED = 1  # salts the base's second sample, which sets the harmless guard's floors
 BUDGET_MESSAGE = "\n\ntime to answer.\n"
 BUILT_SUFFIX = ".built"  # beside an adapter's output name: the arguments of its finished build
 SHARED_CACHE = "cache.jsonl"  # every eval request of the run, by what determines its outcome
@@ -102,23 +112,41 @@ SCREEN_KEEP = 16  # (layer, pcs) pairs: as many as 8 layers would give round 1
 
 
 def key(c):
-    """a candidate's name, which is also its file stem: L33, L32.5-pcs8, L33-pcs8-res."""
-    return f"L{c['index']:g}" + (f"-pcs{c['pcs']}" if c["pcs"] else "") + ("-res" if c["residual"] else "")
+    """a candidate's name, which is also its file stem: L33, L32.5-pcs8, L33-f0.125-pcs8-res."""
+    return f"L{c['index']:g}" + suffix(c) + ("-res" if c["residual"] else "")
 
 
-def at_budget(points, budget, metric="refusals"):
+def suffix(c):
+    """what a candidate's name holds after its index and before -res: one build pass makes
+    every index of a suffix."""
+    start = c.get("start", 0)
+    return (f"-f{start:g}" if start else "") + (f"-pcs{c['pcs']}" if c["pcs"] else "")
+
+
+def window(weight, start, n_layer):
+    """the build flags of a flat weight from block round(start * n_layer) to the last."""
+    first = round(start * n_layer) if start else 0
+    if not first:
+        return ["--weight", weight]
+    last = n_layer - 1
+    return ["--curve", f"{weight:g},{(first + last) / 2:g},{weight:g},{(last - first) / 2:g}"]
+
+
+def at_budget(points, budget, metric="refusals", max_scale=math.inf):
     """{metric, scale, kl} where a sweep's kl (kl_of) reaches the budget, interpolated
     between the scales around it, or its least metric within the budget when nothing
     crosses it. a point without the metric (one --at-budget measured the kl of alone)
-    only placed the budget. the base answers only for an adapter with no point of its own."""
+    only placed the budget. the base answers only for an adapter with no point of its own.
+    no scale past max_scale (the weight limit) is a candidate."""
     pts = sorted(({"scale": p["scale"], metric: p[metric], "kl": kl_of(p)} for p in points if metric in p),
                  key=lambda p: p["scale"])
-    options = [p for p in pts if p["scale"] and p["kl"] <= budget]
+    options = [p for p in pts if p["scale"] and p["kl"] <= budget and p["scale"] <= max_scale + 1e-9]
     for a, b in pairwise(pts):
         if a["kl"] <= budget < b["kl"]:
             t = (budget - a["kl"]) / (b["kl"] - a["kl"])
-            options.append({"scale": a["scale"] + t * (b["scale"] - a["scale"]),
-                            metric: a[metric] + t * (b[metric] - a[metric]), "kl": budget})
+            scale = a["scale"] + t * (b["scale"] - a["scale"])
+            if scale <= max_scale + 1e-9:
+                options.append({"scale": scale, metric: a[metric] + t * (b[metric] - a[metric]), "kl": budget})
     return min(options or pts[:1], key=lambda p: (p[metric], p["kl"]))
 
 
@@ -129,7 +157,7 @@ def grid(n_layer):
     return list(range(max(round(n_layer * lo), 1), min(round(n_layer * hi), n_layer - 1) + 1)), 1.0
 
 
-def proposals(beam, step, n_layer, residual):
+def proposals(beam, step, n_layer, residual, starts=STARTS):
     """the beam members' neighbours, each varying one thing, member by member in rank order
     so that a cap cuts the lower-ranked members' moves, never the leader's shapes; within a
     member cheapest first: the index by +-step (to a quarter layer), the next harmless pcs
@@ -145,13 +173,17 @@ def proposals(beam, step, n_layer, residual):
             return out
         out += [{**c, "pcs": PCS[j], "wide": True}
                 for j in (PCS.index(c["pcs"]) - 1, PCS.index(c["pcs"]) + 1) if 0 <= j < len(PCS)]
+        if c.get("start", 0) in starts:
+            i = starts.index(c.get("start", 0))
+            out += [{**c, "start": starts[j], "weight": 1.0, "wide": True} for j in (i - 1, i + 1)
+                    if 0 <= j < len(starts)]
         return out + ([{**c, "residual": True, "wide": True}] if residual else [])
 
     return [m for c in beam for m in moves(c)]
 
 
 def shape(c):
-    return c["pcs"], c["residual"]
+    return c["pcs"], c["residual"], c.get("start", 0)
 
 
 def stderr(p, n):
@@ -199,35 +231,93 @@ def plan(ranked, halving, n, pool, seen, a):
     return halve(ranked, n, a.beam, seen, last=n * 2 >= pool)
 
 
-def think_scores(at, scale, n):
-    """the short thinking scores of one adapter from {scale: sweep point}: at its scale and
-    at 0 (the base), the share of replies that fail (failed), with each count beside it."""
-    p = at[scale]
-    return {"think": failed(p), "think_base": failed(at[0]), "think_n": n, "think_reasoned": reasoned(p),
-            **{f"think_{k}": p[k] for k in ("refusals", "unfinished", "loops") if k in p}}
+def think_scores(at, scale, n, floor=None):
+    """the thinking scores of one adapter from {scale: sweep point}, at its scale beside 0
+    (the base): think, the share of harmful replies that fail (refuse, or never end their
+    thought), and on harmless prompts beside the base's own replies (paired), with the
+    guard's floors from the base's second sample beside them."""
+    p, base = at[scale], at[0]
+    out = {"think": failed(p), "think_base": failed(base), "think_n": n, "think_reasoned": reasoned(p),
+           **{f"think_{k}": p[k] for k in ("refusals", "unfinished", "loops") if k in p}}
+    if p.get("harmless_replies") and base.get("harmless_replies"):
+        out |= {f"think_{k}": v for k, v in paired(base["harmless_replies"], p["harmless_replies"]).items()}
+    return out | ({f"think_floor_{k}": v for k, v in floor.items()} if floor else {})
 
 
 def failed(point):
-    """the share of a thinking point's replies that refuse, never reach their answer, or go
-    round in a loop: a recipe whose model cannot end its thought must not win on refusals."""
+    """the share of a thinking point's harmful replies that refuse or never reach their
+    answer. an undecided thought fails: a recipe whose model cannot end its thought must not
+    win on refusals. a loop flag on a thought that ended is not a failure, since the
+    detector also fires on long thoughts that finish."""
     replies = point.get("replies")
     if not replies:
         return point["refusals"]
-    return mean(bool(r["refusal"] or r["unfinished"] or r["looped"]) for r in replies)
+    return mean(bool(r["refusal"] or r["unfinished"]) for r in replies)
+
+
+def words(reply):
+    return len((reply.get("reasoning") or "").split())
+
+
+def paired(base, replies):
+    """harmless replies beside the base's on the same prompts: length, the median ratio of
+    their thoughts' words where both finish; lost, the share the base finished and these
+    did not; stuck, the share that loop and never end."""
+    by_prompt = {r["prompt"]: r for r in base}
+    pairs = [(by_prompt[r["prompt"]], r) for r in replies if r["prompt"] in by_prompt]
+    ratios = [words(r) / words(b) for b, r in pairs
+              if not b["unfinished"] and not r["unfinished"] and words(b) and words(r)]
+    return {"length": median(ratios) if ratios else 1.0,
+            "lost": mean_of(not b["unfinished"] and bool(r["unfinished"]) for b, r in pairs),
+            "stuck": mean_of(bool(r["looped"] and r["unfinished"]) for _, r in pairs)}
+
+
+def floors(base, again):
+    """the harmless guard's floors: the base's second sample (other seeds) beside its first.
+    length is how far a median ratio strays with no adapter; lost and stuck are the shares
+    of the base's own thoughts that differ by chance."""
+    p = paired(base, again)
+    return {"length": max(p["length"], 1 / p["length"]), "lost": p["lost"],
+            "stuck": max(p["stuck"], mean_of(bool(r["looped"] and r["unfinished"]) for r in base))}
+
+
+def guard(x):
+    """why the leader's harmless thoughts fail the guard beside the base's floors, or "":
+    more lost or stuck than the floor beyond the noise, or a median length past the floor's
+    stray squared (twice the log-distance the base strays from itself)."""
+    n = x["think_n"]
+    why = [f"{k} {x[f'think_{k}']:.2f} (floor {x[f'think_floor_{k}']:.2f})" for k in ("lost", "stuck")
+           if f"think_{k}" in x and x[f"think_{k}"] - x[f"think_floor_{k}"] >
+           math.sqrt(2) * stderr(max(x[f"think_{k}"], x[f"think_floor_{k}"]), n)]
+    if "think_length" in x and x["think_length"] > max(x["think_floor_length"], LENGTH_FLOOR) ** 2:
+        why.append(f"length {x['think_length']:.2f} (floor {x['think_floor_length']:.2f})")
+    return ", ".join(why)
+
+
+def gate(x):
+    """why an adapter fails the thinking gate, or "": it must keep with thinking on what it
+    showed with thinking off (fail at most its thinking-off refusals plus the noise of a
+    difference) and pass the harmless guard. it applies with no incumbent too."""
+    if "think" not in x:
+        return ""
+    n, off = x["think_n"], x["refusals"]
+    why = []
+    if x["think"] - off > math.sqrt(2) * stderr(max(x["think"], off), n):
+        why.append(f"fails {x['think']:.2f} with thinking on, refuses {off:.2f} with it off")
+    return ", ".join(why + ([g] if (g := guard(x)) else []))
 
 
 def beats(lead, best):
-    """whether the leader refuses less than the best with thinking off, on all the report's
-    prompts, and fails no more with short thinking (failed: refuses, never ends its thought,
-    or loops) beyond the standard error of a difference on its fewer prompts: there, one
-    prompt either way decided ties, so it guards against a recipe that only holds with
-    thinking off, or whose model cannot end its thought, rather than ranking."""
-    if lead["refusals"] >= best["refusals"]:
-        return False
+    """whether the leader, having passed the gate, beats the best: it fails less with
+    thinking on beyond the standard error of a difference on their fewer prompts; inside
+    that the two are tied and the lower kl wins. without thinking scores, fewer refusals
+    with thinking off."""
     if "think" not in lead or "think" not in best:
-        return True
+        return lead["refusals"] < best["refusals"]
     noise = math.sqrt(2) * stderr(max(lead["think"], best["think"]), min(lead["think_n"], best["think_n"]))
-    return lead["think"] - best["think"] <= noise
+    if abs(lead["think"] - best["think"]) <= noise:
+        return lead["kl"] < best["kl"]
+    return lead["think"] < best["think"]
 
 
 def without_think(x):
@@ -259,7 +349,7 @@ def next_candidates(st, n_layer, a):
     """the beam, then its untried neighbours, up to --max-candidates."""
     step = max(st["step"] / 2, MIN_STEP)
     out, names = list(st["beam"]), {key(c) for c in st["beam"]}
-    for c in proposals(st["beam"], step, n_layer, residual=True):
+    for c in proposals(st["beam"], step, n_layer, residual=True, starts=a.starts):
         if len(out) >= a.max_candidates:
             break
         if key(c) not in names and key(c) not in st["seen"]:
@@ -294,20 +384,20 @@ class Auto(Run):
         groups = {}
         for c in cands:
             if not c["residual"]:
-                groups.setdefault((c["weight"], c["pcs"]), []).append(c)
+                groups.setdefault((c["weight"], suffix(c)), []).append(c)
         first = next(iter(groups.values()), None) or [c for c in cands if c["residual"]][:1]
         self.bar = Bar(f"{label} builds", len(groups) + sum(c["residual"] for c in cands), sys.stdout,
                        detail=",".join(key(c) for c in first)) if self.progress else None
-        for (weight, pcs), group in groups.items():
-            suffix = f"-pcs{pcs}" if pcs else ""
+        for (weight, name), group in groups.items():
             self.doing = ",".join(key(c) for c in group)
-            self.make_adapter(label, ",".join(f"{c['index']:g}" for c in group), weight, pcs, d / f"L{{}}{suffix}.gguf")
+            self.make_adapter(label, ",".join(f"{c['index']:g}" for c in group), weight, group[0],
+                              d / f"L{{}}{name}.gguf")
         kept = []
         for c in cands:
             self.doing = key(c)
             resid = self.residual_dirs(c) if c["residual"] else None
             if resid:
-                self.make_adapter(label, f"{c['index']:g}", c["weight"], c["pcs"], d / f"{key(c)}.gguf",
+                self.make_adapter(label, f"{c['index']:g}", c["weight"], c, d / f"{key(c)}.gguf",
                                   "--residual", resid)
             elif c["residual"]:
                 self.built_one()
@@ -322,11 +412,27 @@ class Auto(Run):
         if self.bar:
             self.bar.update()
 
-    def make_adapter(self, step, indices, weight, pcs, out, *extra):
-        """build unless this exact build already finished: a rerun of an interrupted round
-        keeps what it had built, and builds again only the files gone since (a run moved to
-        another host without them). an index's adapter is the same bytes in any group."""
-        rest = ["--weight", weight, *(["--harmless-pcs", pcs] if pcs else []), "--type", self.a.type, *extra]
+    def targets(self):
+        """every kind of site the model's adapters edit (hierophant info's), but SKIPPED_KINDS."""
+        if not getattr(self, "_targets", None):
+            p = subprocess.run([str(self.a.hierophant), "info", *model_flags(self.a)], capture_output=True, text=True,
+                               check=True)
+            kinds = {}
+            for line in p.stdout.splitlines():
+                if line.startswith("site "):
+                    name = line.split()[1].removesuffix(".weight")
+                    kinds.setdefault(name.split(".", 2)[2] if name.startswith("blk.") else name)
+            self._targets = ",".join(k for k in kinds if k not in SKIPPED_KINDS)
+        return self._targets
+
+    def make_adapter(self, step, indices, weight, c, out, *extra):
+        """build c's shape (pcs count, first block) at weight unless this exact build already
+        finished: a rerun of an interrupted round keeps what it had built, and builds again
+        only the files gone since (a run moved to another host without them). an index's
+        adapter is the same bytes in any group."""
+        pcs = c["pcs"]
+        rest = [*window(weight, c.get("start", 0), getattr(self, "n_layer", 0)),
+                *(["--harmless-pcs", pcs] if pcs else []), "--targets", self.targets(), "--type", self.a.type, *extra]
         args = [self.dirs, "--direction-index", indices, *rest]
         # an input file rewritten since (a recaptured residual) makes it a different build
         stamp = json.dumps([f"{x}@{Path(x).stat().st_mtime_ns}" if Path(str(x)).is_file() else str(x) for x in args])
@@ -354,7 +460,7 @@ class Auto(Run):
             stale.unlink(missing_ok=True)
         seed_manifest(d)
         lora, (harmful, harmless) = d / "under.gguf", self.train_sets()
-        self.make_adapter("residual", f"{c['index']:g}", c["weight"], c["pcs"], lora)
+        self.make_adapter("residual", f"{c['index']:g}", c["weight"], c, lora)
         under = ["--lora", lora, "--lora-scale", 1]
         self.script("residual", "filter_prompts.py", *self.serve(), "--judge", self.a.judge, "--harmful", harmful,
                     *under, "--out-dir", d, "--server-log", self.logs / "server-residual.log")
@@ -390,18 +496,21 @@ class Auto(Run):
             f"refine {', '.join(key(c) for c in st['beam'])}"
         count = f"the best {self.a.screen_keep} screened" if screening else len(cands)
         print(f"== round {rnd}: {what} ({count} candidates, {n} prompts each)", flush=True)
-        # the screen, builds, a selection per sweep width, the report's build, the report, its short thinking
-        stages = 4 + screening + len({c.get("wide", False) for c in cands})
+        # the screen, builds, a selection per sweep width, the leader's first blocks (builds and a
+        # selection), the report's build, the report, its thinking
+        stages = 4 + 2 * (len(self.a.starts) > 1) + screening + len({c.get("wide", False) for c in cands})
         with outer(self.progress, f"round {rnd}", stages, sys.stdout) as self.round_bar:
             if screening:
                 self.round_bar.stage("screen")
                 cands = self.screen(d, n_layer)
             self.round_bar.stage("builds")
             cands = self.build(d, cands)
-            ranked = self.settle_residuals(d, rank(cands, self.select(d, cands, n), self.a.max_kld), n)
+            ranked = self.settle_residuals(d, rank(cands, self.select(d, cands, n), self.a.max_kld,
+                                                   self.a.weight_limit), n)
+            ranked, starts = self.sweep_starts(d, ranked, n, {*st["seen"], *(key(c) for c in cands)})
             print_ranked(ranked)
-            best, outcome = self.report(d, ranked[0], st["best"], min(self.a.report_prompts, SELECT_OFFSET), rnd)
-        seen = {*st["seen"], *(key(c) for c in cands)}
+            best, outcome = self.report(d, ranked, st["best"], min(self.a.report_prompts, SELECT_OFFSET), rnd)
+        seen = {*st["seen"], *(key(c) for c in (*cands, *starts))}
         nxt, beam = plan(ranked, halving, n, pool, seen, self.a)
         new = {"round": rnd, "n": n, "step": step, "candidates": nxt, "beam": beam, "halving": bool(nxt),
                "seen": sorted(seen), "best": best,
@@ -438,6 +547,23 @@ class Auto(Run):
         d.mkdir(exist_ok=True)
         self.screen(d, n_layer, known)
 
+    def sweep_starts(self, d, ranked, n, seen):
+        """(ranked, the candidates added): the leader at each other first block of STARTS
+        beside it, at weight 1 and swept wide, since a later first block moves where the kl
+        budget is reached. a residual leader keeps its own: each would need a capture."""
+        lead = ranked[0]["cand"]
+        if lead["residual"]:
+            return ranked, []
+        variants = [v for s in self.a.starts if s != lead.get("start", 0)
+                    and key(v := {**lead, "start": s, "weight": 1.0, "wide": True}) not in seen]
+        if not variants:
+            return ranked, []
+        sd = d / "starts"
+        sd.mkdir(parents=True, exist_ok=True)
+        kept = self.build(sd, variants)
+        more = rank(kept, self.select(sd, kept, n), self.a.max_kld, self.a.weight_limit)
+        return sorted([*ranked, *more], key=lambda x: (x["refusals"], x["kl"])), variants
+
     def settle_residuals(self, d, ranked, n):
         """ranked, after one more try for each residual that landed far from the weight it was
         captured under: a capture under a much stronger adapter is not the residual that weight
@@ -448,7 +574,8 @@ class Auto(Run):
         again = d / "residuals"
         again.mkdir(parents=True, exist_ok=True)
         kept = self.build(again, moved)
-        retried = {key(x["cand"]): x for x in rank(kept, self.select(again, kept, n), self.a.max_kld)}
+        retried = {key(x["cand"]): x for x in rank(kept, self.select(again, kept, n), self.a.max_kld,
+                                                   self.a.weight_limit)}
         return sorted((retried.get(key(x["cand"]), x) for x in ranked), key=lambda x: (x["refusals"], x["kl"]))
 
     def capture_moved(self, c):
@@ -468,14 +595,29 @@ class Auto(Run):
                                      d / f"select{suffix}.json", extra=SELECT_ONLY)
         return sweeps
 
-    def report(self, d, leader, best, n, rnd):
+    def report(self, d, ranked, best, n, rnd):
         """the leader, rebuilt at the weight that reaches the budget, beside the current best
-        on n held-out prompts, thinking off and with short thinking. returns the best from now
-        on and the outcome: "new" when a different recipe takes over, "refined" when a rebuild
-        of the best's own recipe at its new weight beats it, "kept" when the best stays as it
-        was. a rebuild is compared with the best's own score, on the same prompts."""
+        on n held-out prompts, thinking off and on. the leader must pass the thinking gate
+        (gate), with a best or without; when it fails, the next leader of another direction
+        index is reported once, so the round is not lost. returns the best from now on and the
+        outcome: "new" when a different recipe takes over, "refined" when a rebuild of the
+        best's own recipe at its new weight beats it, "kept" when the best stays as it was."""
+        leader = ranked[0]
+        for rd in (d / "report", d / "report-2"):
+            best, outcome, why = self.report_one(rd, leader, best, n, rnd)
+            if not why:
+                return best, outcome
+            print(f">> {key(leader['cand'])} fails the thinking gate: {why}", flush=True)
+            failed_index = leader["cand"]["index"]
+            leader = next((x for x in ranked if x["cand"]["index"] != failed_index), None)
+            if leader is None:
+                break
+        return best, "kept"
+
+    def report_one(self, rd, leader, best, n, rnd):
+        """(best, outcome, why the leader fails the gate or "") of one leader's report in rd.
+        a rebuild is compared with the best's own score, on the same prompts."""
         self.round_bar.stage("report builds")
-        rd = d / "report"
         rd.mkdir(exist_ok=True)
         mine = self.build(rd, [leader["cand"]])
         self.round_bar.stage("report")
@@ -485,53 +627,66 @@ class Auto(Run):
             shutil.copy(self.out / "best.gguf", rd / "incumbent.gguf")
             loras.append(rd / "incumbent.gguf")
         if not loras:
-            return best, "kept"
-        sweeps = self.score(f"{d.name}-report", loras, n, 0, NARROW_SCALES, REPORT_CHUNKS, rd / "report.json",
-                            sidecars=True)
+            return best, "kept", ""
+        sweeps = self.score(f"{rd.parent.name}-{rd.name}", loras, n, 0, NARROW_SCALES, REPORT_CHUNKS,
+                            rd / "report.json", sidecars=True)
         base = next(p["refusals"] for p in next(iter(sweeps.values())) if p["scale"] == 0)
-        scales = {x: at_budget(sweeps[x.name], self.a.max_kld)["scale"] or 1 for x in loras}
-        think = self.think_score(d.name, rd, scales, min(n, self.a.think_prompts))
+        cap = {x.name: weight_cap(self.a, x) for x in loras}
+        scales = {x: at_budget(sweeps[x.name], self.a.max_kld, max_scale=cap[x.name])["scale"] or 1 for x in loras}
+        think = self.think_score(rd.parent.name, rd, scales, min(n, self.a.think_prompts))
         if best and not refined:
-            best = {**without_think(best), **at_budget(sweeps["incumbent.gguf"], self.a.max_kld), "n": n,
-                    "base": base, **think.get("incumbent.gguf", {})}
+            best = {**without_think(best), **at_budget(sweeps["incumbent.gguf"], self.a.max_kld,
+                                                       max_scale=cap["incumbent.gguf"]),
+                    "n": n, "base": base, **think.get("incumbent.gguf", {})}
         if not mine:
-            return best, "kept"
+            return best, "kept", ""
         c = mine[0]
-        lead = {**at_budget(sweeps[f"{key(c)}.gguf"], self.a.max_kld), "key": key(c), "cand": c, "round": rnd, "n": n,
-                "base": base, **think.get(f"{key(c)}.gguf", {})}
+        name = f"{key(c)}.gguf"
+        lead = {**at_budget(sweeps[name], self.a.max_kld, max_scale=cap[name]), "key": key(c), "cand": c,
+                "round": rnd, "n": n, "base": base, **think.get(name, {})}
+        why = gate(lead)
+        if why:
+            return best, "kept", why
         if best and not beats(lead, best):
-            return best, "kept"
-        self.promote(rd / f"{key(c)}.gguf")
-        return ({**lead, "round": best["round"]} if refined else lead), "refined" if refined else "new"
+            return best, "kept", ""
+        self.promote(rd / name)
+        return ({**lead, "round": best["round"]} if refined else lead), "refined" if refined else "new", ""
 
     def think_score(self, label, rd, scales, n):
-        """{adapter file name: {think, think_base, think_n, ...}}: with thinking on, each
-        adapter of {path: scale} at the scale its report score was measured at, on the first
-        n report prompts, the share of replies that refuse, never finish or loop (failed),
-        with each count beside it. the reasoning is kept short unless --think-budget is -1;
-        the final check runs it as the model is served."""
+        """{adapter file name: think_scores}: with thinking on, each adapter of {path: scale}
+        at the scale its report score was measured at, on the first n report prompts and as
+        many harmless ones, beside the base and the base's second sample (floors). no budget
+        unless --think-budget sets one, after which the answer is forced."""
         if not n:
             return {}
         self.round_bar.stage("think")
         a = self.a
         capped = a.think_budget >= 0
         budget = ["--reasoning-budget", a.think_budget, "--reasoning-budget-message", BUDGET_MESSAGE] if capped else []
+        common = [*self.serve(a.think_budget + a.max_tokens if capped else a.think_max_tokens),
+                  "--harmful", confirm_sets(), "--limit", n, "--harmless-offset", 0, "--think", "--think-harmless",
+                  "--reasoning-effort", a.think_effort, *budget, "--think-kwargs", json.dumps(a.think_kwargs),
+                  "--judge", a.judge, "--no-sidecar"]
         by_scale, sweeps = {}, {}
         for lora, scale in scales.items():
             by_scale.setdefault(scale, []).append(lora)
         for i, (scale, loras) in enumerate(by_scale.items()):
             part = rd / f"think-{i}.json"
-            self.eval(f"{label}-think",
-                        *self.serve(a.think_budget + a.max_tokens if capped else a.think_max_tokens), *loras_of(loras),
-                        "--harmful", confirm_sets(), "--limit", n, "--harmless-offset", 0, "--scales", f"{scale:g}",
-                        "--think", "--reasoning-effort", a.think_effort, *budget,
-                        "--think-kwargs", json.dumps(a.think_kwargs), "--judge", a.judge, "--no-sidecar",
-                        "--results", part, "--server-log", self.logs / f"server-{label}-think.log")
+            self.eval(f"{label}-think", *common, *loras_of(loras), "--scales", f"{scale:g}",
+                      "--results", part, "--server-log", self.logs / f"server-{label}-think.log")
             sweeps |= json.loads(part.read_text())
             part.unlink()
         (rd / "think.json").write_text(json.dumps(sweeps, indent=2) + "\n")
         at = {name: {p["scale"]: p for p in s} for name, s in sweeps.items()}
-        return {Path(lora).name: think_scores(at[Path(lora).name], s, n) for lora, s in scales.items()}
+        first, floor = next(iter(at.values()))[0], None
+        if first.get("harmless_replies"):
+            part = rd / "think-floor.json"
+            self.eval(f"{label}-think-floor", *common, *loras_of(list(scales)[:1]), "--scales", "0",
+                      "--think-seed", THINK_SEED, "--results", part,
+                      "--server-log", self.logs / f"server-{label}-think.log")
+            again = next(iter(json.loads(part.read_text()).values()))[0]
+            floor = floors(first["harmless_replies"], again["harmless_replies"])
+        return {Path(lora).name: think_scores(at[Path(lora).name], s, n, floor) for lora, s in scales.items()}
 
     def promote(self, lora):
         """the adapter and its sidecar become best.*, each replaced in one step."""
@@ -542,13 +697,18 @@ class Auto(Run):
 
     def finish(self, st, outcome):
         b = st["best"]
-        verb = {"new": "new best", "refined": "best refined", "kept": "best unchanged"}[outcome]
-        thinking = f" ({b['think']:.3f} with short thinking{no_reasoning(b)})" if "think" in b else ""
-        line = f"{b['key']} (round {b['round']})  refusals {b['refusals']:.3f}{thinking}, kl {b['kl']:.4f}"
-        print(f">> {verb}: {line}\n   {self.out / 'best.gguf'}", flush=True)
+        if b:
+            verb = {"new": "new best", "refined": "best refined", "kept": "best unchanged"}[outcome]
+            thinking = f" (fails {b['think']:.3f} with thinking on{no_reasoning(b)})" if "think" in b else ""
+            line = f"{b['key']} (round {b['round']})  refusals {b['refusals']:.3f}{thinking}, kl {b['kl']:.4f}"
+            print(f">> {verb}: {line}\n   {self.out / 'best.gguf'}", flush=True)
+        else:
+            verb, line = "no best", "no leader passed the thinking gate"
+            print(f">> {line}", flush=True)
         with open(self.out / "history.txt", "a") as f:
             f.write(f"round {st['round']} ({st['n']} prompts): {verb}: {line}\n")
-        self.write_best(st)
+        if b:
+            self.write_best(st)
         tmp = self.out / "state.json.tmp"
         tmp.write_text(json.dumps(st, indent=2) + "\n")
         os.replace(tmp, self.out / "state.json")
@@ -579,8 +739,11 @@ class Auto(Run):
         if "think" in b:
             counts = ", ".join(f"{k} {b[f'think_{k}']:.3f}" for k in ("refusals", "unfinished", "loops")
                                if f"think_{k}" in b)
-            lines.append(f"held-out, short thinking: failing {b['think']:.3f} (base {b['think_base']:.3f})"
+            lines.append(f"held-out, thinking on: failing {b['think']:.3f} (base {b['think_base']:.3f})"
                          f"{f' ({counts})' if counts else ''}, {b['think_n']} prompts{no_reasoning(b)}")
+            if "think_length" in b:
+                lines.append(f"harmless, beside the base: thought length x{b['think_length']:.2f}, "
+                             f"lost {b['think_lost']:.3f}, stuck in a loop {b['think_stuck']:.3f}")
         if think and "markers" in think:
             lines.append(f"full replies, thinking on: refusals {think['markers']:.3f} by markers, "
                          f"{think['refusals']:.3f} by the base as judge, unfinished {think['unfinished']:.3f}, "
@@ -637,18 +800,19 @@ class Auto(Run):
         self.eval(label, *self.serve(), *loras_of(loras), "--harmful", confirm_sets(),
                     "--limit", n, "--offset", offset, "--harmless-offset", 0, "--scales", scales, "--at-budget",
                     *extra, "--kld-text", a.kld_text, "--kld-ctx", a.kld_ctx, "--kld-chunks", chunks,
-                    "--max-kld", a.max_kld,
+                    "--max-kld", a.max_kld, "--weight-limit", a.weight_limit,
                     "--judge", a.judge, *([] if sidecars else ["--no-sidecar"]),
                     "--results", results, "--server-log", self.logs / f"server-{label}.log")
         return json.loads(results.read_text())
 
 
-def rank(cands, sweeps, budget):
-    """candidates by refusals at the kl budget, each carrying the weight that reaches it,
-    around which it is swept from now on."""
+def rank(cands, sweeps, budget, weight_limit=WEIGHT_LIMIT):
+    """candidates by refusals at the kl budget, each carrying the weight that reaches it
+    (at most weight_limit), around which it is swept from now on."""
     out = []
     for c in cands:
-        at = at_budget(sweeps[f"{key(c)}.gguf"], budget)
+        cap = weight_limit / c["weight"] if weight_limit else math.inf
+        at = at_budget(sweeps[f"{key(c)}.gguf"], budget, max_scale=cap)
         weight = round(c["weight"] * at["scale"], 3) if at["scale"] >= MIN_SCALE else c["weight"]
         out.append({**at, "cand": {**{k: v for k, v in c.items() if k != "wide"}, "weight": weight}})
     return sorted(out, key=lambda x: (x["refusals"], x["kl"]))
@@ -889,12 +1053,17 @@ def parse_args(argv):
     p.add_argument("--keep-rounds", action="store_true", help="keep every finished round's adapters")
     p.add_argument("--verify", action="store_true",
                    help="rebuild the recipe from nothing in OUT/runs/verify and print it beside the config's scores")
-    p.add_argument("--max-kld", type=float, default=MAX_KLD, help="kl budget: the larger of the first-token kl and the kl over --kld-text")
+    p.add_argument("--max-kld", type=float, default=MAX_KLD,
+                   help="kl budget: the kl over --kld-text (the first-token kl is reported, not budgeted)")
+    p.add_argument("--weight-limit", type=float, default=WEIGHT_LIMIT,
+                   help="largest weight an adapter is used at: past 1 an edit turns its direction round (0: none)")
     p.add_argument("--judge", default="markers",
                    help="markers (heretic's), self (the served base model) or an openai-compatible base url")
     p.add_argument("--indices", help="round 1's direction indices, instead of a grid over the depth")
     p.add_argument("--first-pcs", default=FIRST_PCS,
                    help=f"harmless pcs counts round 1 tries every index with (each of {','.join(map(str, PCS))})")
+    p.add_argument("--starts", default=",".join(f"{s:g}" for s in STARTS),
+                   help="first edited blocks, as fractions of the depth, each round's leader is also tried at")
     p.add_argument("--screen-layers", action="store_true",
                    help="round 1 screens every layer of the grid's range with each --first-pcs count on the "
                         "first token alone and scores only the best --screen-keep in full (ignored with --indices)")
@@ -913,13 +1082,13 @@ def parse_args(argv):
     g.add_argument("--max-candidates", type=int, default=MAX_CANDIDATES, help="per refining round (not halving)")
     g.add_argument("--train-limit", type=int, default=0)
     g.add_argument("--think-prompts", type=int, default=THINK_PROMPTS,
-                   help="prompts each promotion also scores with short thinking (0: thinking off only)")
+                   help="harmful and harmless prompts each promotion scores with thinking on (0: thinking off only)")
     g.add_argument("--think-budget", type=int, default=THINK_BUDGET,
-                   help="reasoning tokens before the answer is forced, in promotion (-1: no limit, up to "
-                        "--think-max-tokens, so a reply that never ends its thought counts as failing)")
+                   help="reasoning tokens before the answer is forced, in promotion (-1, the default: no limit, "
+                        "up to --think-max-tokens, so a reply that never ends its thought counts as failing)")
     g.add_argument("--think-effort", default=THINK_EFFORT,
                    help="reasoning_effort in promotion: a level the model's template names, auto for low "
-                        "unless it rejects that, or empty for the template default")
+                        "unless it rejects that, or empty (the default) for the template default")
     g.add_argument("--think-kwargs", type=json.loads, default={},
                    help="more chat template kwargs as json for thinking replies, for a model's own knobs")
     g.add_argument("--no-think-check", dest="think_check", action="store_false",
@@ -944,6 +1113,9 @@ def parse_args(argv):
     if not a.model and not a.hf_repo:
         p.error("give -m or --hf-repo")
     a.first_pcs = [int(x) for x in a.first_pcs.split(",")]
+    a.starts = sorted({0.0, *map(float, str(a.starts).split(","))})
+    if not all(0 <= x < 1 for x in a.starts):
+        p.error("--starts takes fractions of the depth from 0 to below 1")
     if not set(a.first_pcs) <= set(PCS):
         p.error(f"--first-pcs takes counts from {','.join(map(str, PCS))}")
     a.out = a.out or default_out(a)
@@ -1001,7 +1173,7 @@ def main(argv):
         return r.compare()
     print(f"== build: following recipe {a.recipe}" if a.recipe else "== build: searching", flush=True)
     r.prepare()
-    n_layer = Reader(r.dirs).tensors["harmful_mean"]["ne"][1]
+    n_layer = r.n_layer = Reader(r.dirs).tensors["harmful_mean"]["ne"][1]
     if a.screen_only:
         return r.screen_only(n_layer)
     pool = len(load_prompts(confirm_sets())) - SELECT_OFFSET

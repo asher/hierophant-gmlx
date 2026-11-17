@@ -150,8 +150,20 @@ class Accept(unittest.TestCase):
         self.assertNotIn("provisional", path.read_text())
 
     def test_a_recipe_name_reads_back(self):
-        for name in ("L33", "L32.5-pcs8", "L33-pcs8-res"):
+        for name in ("L33", "L32.5-pcs8", "L33-pcs8-res", "L19-f0.125-pcs8-res"):
             self.assertEqual(config.recipe_name(config.parse_recipe(name)), name)
+
+    def test_a_first_block_is_part_of_the_recipe(self):
+        self.assertEqual(config.parse_recipe("L19-f0.125-pcs8")["start"], 0.125)
+        self.assertEqual(config.parse_recipe("L19")["start"], 0)
+        # a window to the last block: blocks 4 to 31 of 32, blocks 2 to 39 of 40
+        def curve(pos, dist):
+            return {"max_weight": 1, "max_weight_position": pos, "min_weight": 1, "min_weight_distance": dist}
+
+        self.assertEqual(config.start_of(curve(17.5, 13.5)), 0.125)
+        self.assertEqual(config.start_of(curve(20.5, 18.5)), 0.0625)
+        self.assertEqual(config.start_of(curve(0, float("inf"))), 0)
+        self.assertEqual(config.built_recipe({"directions": {"index": 19}, "curve": curve(17.5, 13.5)}), "L19-f0.125")
 
     def test_a_bad_recipe_name_fails(self):
         with self.assertRaisesRegex(config.ConfigError, "not a recipe"):

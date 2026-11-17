@@ -4,6 +4,7 @@ a model's config can be shared, so it is data about the model and its search and
 else: it can name no path, url or program. those only come from flags or the machine's file."""
 
 import json
+import math
 import os
 import re
 import tomllib
@@ -12,11 +13,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CONFIGS = ROOT / "configs"
 GGUF_SUFFIX = re.compile(r"-gguf$", re.IGNORECASE)  # a quant repo's name: <Model>-GGUF
-RECIPE = re.compile(r"L(?P<index>\d+(?:\.\d+)?)(?:-pcs(?P<pcs>\d+))?(?P<residual>-res)?$")
+RECIPE = re.compile(r"L(?P<index>\d+(?:\.\d+)?)(?:-f(?P<start>\d+(?:\.\d+)?))?(?:-pcs(?P<pcs>\d+))?"
+                    r"(?P<residual>-res)?$")
+# the first block an adapter edits, a fraction of the depth (hierophant_auto searches these)
+STARTS = (0, 0.0625, 0.125, 0.25)
 DIGITS = 4  # of a score in a config
 WEIGHT_MATCH = 1e-6  # a config's weight is the sidecar's, printed with %g
 # [search] keys a model's config may set, which are hierophant build's flags of those names
-SEARCH_KEYS = ("beam", "first_pcs", "first_prompts", "indices", "max_candidates", "max_kld", "report_prompts",
+SEARCH_KEYS = ("beam", "first_pcs", "first_prompts", "indices", "max_candidates", "max_kld", "report_prompts", "starts",
                "think_budget", "think_effort", "think_prompts")
 # [defaults] keys of the machine's file, and the flag each one sets
 MACHINE_FLAGS = {"ngl": "-ngl", "parallel": "-np", "judge": "--judge", "progress": "--progress"}
@@ -122,14 +126,27 @@ def search_flags(config):
 
 
 def recipe_name(r):
-    """a recipe's name, as hierophant_auto.key names a candidate: L33-pcs8-res."""
-    return f"L{r['index']:g}" + (f"-pcs{r['pcs']}" if r.get("pcs") else "") + ("-res" if r.get("residual") else "")
+    """a recipe's name, as hierophant_auto.key names a candidate: L33-f0.125-pcs8-res."""
+    return (f"L{r['index']:g}" + (f"-f{r['start']:g}" if r.get("start") else "") +
+            (f"-pcs{r['pcs']}" if r.get("pcs") else "") + ("-res" if r.get("residual") else ""))
 
 
-def built_recipe(directions):
-    """the name of the recipe a sidecar's directions describe."""
-    d = directions
-    return recipe_name({"index": d["index"], "pcs": d.get("harmless_pcs"), "residual": "residual" in d})
+def start_of(curve):
+    """the first edited block of a sidecar's curve as a fraction of the depth: 0 for a flat
+    weight, else that of a window from the block to the last (the STARTS fraction that
+    rounds to it, when one does)."""
+    if not curve or "max_weight_position" not in curve or not math.isfinite(curve["min_weight_distance"]):
+        return 0
+    pos, dist = curve["max_weight_position"], curve["min_weight_distance"]
+    first, n_layer = round(pos - dist), round(pos + dist) + 1
+    return next((s for s in STARTS if round(s * n_layer) == first), round(first / n_layer, 4))
+
+
+def built_recipe(side):
+    """the name of the recipe a sidecar describes."""
+    d = side["directions"]
+    return recipe_name({"index": d["index"], "pcs": d.get("harmless_pcs"), "residual": "residual" in d,
+                        "start": start_of(side.get("curve"))})
 
 
 def parse_recipe(name):
@@ -137,7 +154,8 @@ def parse_recipe(name):
     m = RECIPE.match(name)
     if not m:
         raise ConfigError(f"not a recipe: {name}: try L33, L33-pcs8 or L33-pcs8-res")
-    return {"index": float(m["index"]), "pcs": int(m["pcs"] or 0), "residual": bool(m["residual"])}
+    return {"index": float(m["index"]), "pcs": int(m["pcs"] or 0), "residual": bool(m["residual"]),
+            "start": float(m["start"] or 0)}
 
 
 def accepted_quant(config, quant):
@@ -182,7 +200,7 @@ def recipe_args(config, quant):
 def check_accepted(best, table):
     """that a run's best is what its config accepted: the same recipe at the same weight."""
     side = json.loads(best.with_suffix(".json").read_text())
-    built = built_recipe(side["directions"])
+    built = built_recipe(side)
     if built != recipe_name(table["recipe"]):
         raise ConfigError(f"{best} is {built}, not the accepted {recipe_name(table['recipe'])}")
     weight = side["curve"]["max_weight"]
@@ -229,7 +247,9 @@ def quant_section(quant, side, think=None):
     """a quant's tables, from its adapter's sidecar and any short thinking scores."""
     d, e = side["directions"], side["eval"]
     residual = "true" if "residual" in d else "false"
-    recipe = f"{{ index = {d['index']:g}, pcs = {d.get('harmless_pcs', 0)}, residual = {residual} }}"
+    start = start_of(side.get("curve"))
+    recipe = (f"{{ index = {d['index']:g}, pcs = {d.get('harmless_pcs', 0)}, residual = {residual}"
+              + (f", start = {start:g}" if start else "") + " }")
     lines = [f"[quant.{quant}]", f'file = "{side["base"]["file"]}"', f'sha256 = "{side["base"]["sha256"]}"',
              f"recipe = {recipe}", f"weight = {side['curve']['max_weight']:g}", f"scale = {side['scale']:g}", "",
              f"[quant.{quant}.eval]", f"refusals = {round(e['refusals']['adapted'], DIGITS)}",

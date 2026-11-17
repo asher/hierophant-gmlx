@@ -187,7 +187,7 @@ def stage(a):
         stem = f"{model}{NAME_TAG}{quant}"
         shutil.copy(lora, out / f"{stem}.gguf")
         shutil.copy(lora.with_suffix(".json"), out / f"{stem}.json")
-        published = built_recipe(side["directions"])
+        published = built_recipe(side)
         ladder = [{**x, "published": x["recipe"] == published} for x in ladder_of(lora.parent)]
         if ladder:
             (out / f"{LADDER}{quant}.json").write_text(json.dumps(ladder, indent=2) + "\n")
