@@ -1978,7 +1978,7 @@ def resolve_model(p, args):
             args.model = resolve_hf_python(args.hf_repo, getattr(args, "hf_file", ""), getattr(args, "offline", False))
     elif not args.model:
         p.error("one of -m or --hf-repo is required")
-    if hasattr(args, "think_sampling"):
+    if hasattr(args, "think") and hasattr(args, "think_sampling"):
         if args.think and not args.think_sampling and getattr(args, "sample", None):
             args.think_sampling = dict(args.sample)
         else:

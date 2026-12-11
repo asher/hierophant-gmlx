@@ -504,6 +504,18 @@ class GmlxFirstClassPolish(unittest.TestCase):
         self.assertEqual(bad_search.returncode, 2)
         self.assertIn("--expert-rank must be >= 1", bad_search.stderr)
 
+        # ara_search.parse_args succeeds without a --think flag and preserves --think-sampling
+        d_args = tmpdir(self.addCleanup)
+        hv = d_args / "hv.txt"
+        kt = d_args / "kt.txt"
+        hv.write_text("hi\n")
+        kt.write_text("wiki\n")
+        parsed_a = asrc.parse_args([
+            "-m", str(TIED), "--harmless-val", str(hv), "--kld-text", str(kt),
+            "--think-sampling", '{"temperature": 0.6}',
+        ])
+        self.assertEqual(parsed_a.think_sampling, {"temperature": 0.6})
+
         # machine default judge=markers must NOT override ARA's default self-comply
         home = tmpdir(self.addCleanup)
         (home / "hierophant").mkdir()
