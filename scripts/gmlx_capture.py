@@ -11,6 +11,7 @@ adapter -d reads it unchanged.
 
 import argparse
 import json
+import mmap
 import struct
 import subprocess
 import sys
@@ -36,6 +37,58 @@ from progress import Bar
 PROGRESS_EVERY = 32  # prompts between progress lines without --progress, as hierophant capture
 FORMAT = "gmlx.capture"  # the format gmlx capture names in its metadata
 DTYPES = {"F32": TYPE_F32, "F16": TYPE_F16}
+
+
+class SafetensorsMmap:
+    """read-only memory-mapped safetensors reader, slicing one tensor at a time without
+    copying multi-GB site captures into RAM."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._file = None
+        self._mm = None
+        try:
+            self._file = open(self.path, "rb")
+            self._mm = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
+            (head_len,) = struct.unpack_from("<Q", self._mm, 0)
+            self._base = 8 + head_len
+            header = json.loads(self._mm[8:self._base].decode("utf-8"))
+            self.meta = header.pop("__metadata__", {}) or {}
+            self.tensors = {name: (t["dtype"], list(t["shape"]), int(t["data_offsets"][0]), int(t["data_offsets"][1]))
+                            for name, t in header.items()}
+        except BaseException:
+            self.close()
+            raise
+
+    def raw(self, name):
+        """a zero-copy memoryview of tensor `name`."""
+        _, _, start, end = self.tensors[name]
+        return memoryview(self._mm)[self._base + start:self._base + end]
+
+    def read_bytes(self, name):
+        """copy only tensor `name` out of the mapped file, without holding a buffer export."""
+        _, _, start, end = self.tensors[name]
+        return bytes(self._mm[self._base + start:self._base + end])
+
+    def shape(self, name):
+        return self.tensors[name][1]
+
+    def dtype(self, name):
+        return self.tensors[name][0]
+
+    def close(self):
+        if self._mm is not None:
+            self._mm.close()
+            self._mm = None
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
 
 
 def read_safetensors(path):
@@ -86,6 +139,41 @@ class Progress:
         if self.current:
             self.current.close()
         self.current = None
+
+
+def run_site_capture(command, model, sets, out, sites, layers="", positions=1, think=False, system="",
+                     lora="", lora_scale=1.0, f32=False, progress=False):
+    """run `gmlx capture --sites` directly into a safetensors file; returns its result event."""
+    cmd = [command, "capture", str(model), *[a for name, path in sets.items() for a in ("--prompts", f"{name}={path}")],
+           "--sites", sites if isinstance(sites, str) else ",".join(sites),
+           *(["--layers", str(layers)] if layers else []),
+           "--positions", str(positions), "--think" if think else "--no-think",
+           *(["--system", system] if system else []),
+           *(["--adapter", f"{lora}:{float(lora_scale)!r}"] if lora else []),
+           *(["--f32"] if f32 else []),
+           "--json", "--out", str(out)]
+    prog, result = Progress(progress), None
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as p:
+        try:
+            for line in p.stdout:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    print(line, end="", file=sys.stderr)
+                    continue
+                if event.get("event") == "progress":
+                    prog(event["set"], event["done"], event["total"])
+                elif event.get("event") == "result":
+                    result = event
+        except BaseException:
+            stop(p)
+            raise
+    prog.close()
+    if p.returncode != 0:
+        sys.exit(f"error: gmlx capture exited with {p.returncode}")
+    if result is None:
+        sys.exit("error: gmlx capture wrote no result line")
+    return result
 
 
 def run_capture(args, command, model, sets, out):

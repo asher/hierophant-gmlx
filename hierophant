@@ -47,15 +47,20 @@ each command's --help lists its options.
                     write the best, or RECIPE, into the model's config
   verify MODEL      rebuild the accepted recipe from nothing, beside its scores
   serve MODEL [-- ARGS]
-                    llama-server with the best at its scale
+                    llama-server or gmlx serve with the best at its scale
   chat MODEL [-- ARGS]
-                    llama-cli with the best at its scale
+                    llama-cli or gmlx chat with the best at its scale
   publish MODEL     stage every accepted adapter, or one with :QUANT, and
                     --upload sends them, or upload = true in the machine's
                     config, unless --no-upload; REPO:QUANT with no config and
                     ADAPTER files take --license and --user
   prune MODEL       list what no round will read again; --yes deletes it
   curves MODEL      search weight curves over --split-dir adapters
+  ara fit           fit an ARA LoRA GGUF from a gmlx site capture (MLX Python)
+  ara search MODEL  run automated ARA search on gmlx
+  ara judge-check MODEL
+                    validate self-comply judge against a hand-labelled fixture
+  ara step0 MODEL   run Step 0 / acceptance evaluation on gmlx
   config MODEL      the flags build gets from the configs
   data fetch        fetch the prompt sets
   data models       fetch the tiny test models
@@ -77,6 +82,10 @@ COMMANDS = {
     "prune": (AUTO, ("--prune",), True),
     "eval": (EVAL, (), True),
     "curves": ("hierophant_search.py", (), True),
+    "ara fit": ("ara_fit.py", (), False),
+    "ara search": ("ara_search.py", (), True),
+    "ara judge-check": ("ara_judge.py", ("judge-check",), True),
+    "ara step0": ("ara_judge.py", ("step0",), True),
     "publish": ("hierophant_publish.py", (), False),
     "data fetch": ("fetch_datasets.py", (), False),
     "data models": ("fetch_models.py", (), False),
@@ -121,7 +130,11 @@ def model_args(args, name):
         base, config = resolve(args[0], quant, load_configs())
         args = args[1:]
     tag = base[1].partition(":")[2] if base[:1] == ["--hf-repo"] else ""
-    return [*machine_flags(load_machine()), *(search_flags(config) if COMMANDS[name][0] == AUTO else []),
+    mflags = machine_flags(load_machine())
+    if name.startswith("ara "):
+        # keep ARA's default self-comply judge instead of inheriting a rank-1 markers default
+        _, mflags = take_flag(mflags, "--judge")
+    return [*mflags, *(search_flags(config) if COMMANDS[name][0] == AUTO else []),
             *follow_flags(name, config, tag, args), *base, *(x for x in args if x != "--search")]
 
 
@@ -144,21 +157,22 @@ def publish_line(args):
         return args
     quant, args = take_flag(args, "--quant")
     name, args = take_flag(args, "--name")
+    backend, args = take_flag(args, "--backend")
     model, _, tag = args[0].partition(":")
     configs = load_configs()
     stem = config_of_repo(model, configs) if "/" in model else find_config(model, configs)
     if stem:
-        return [*publish_args(stem, configs[stem], load_machine(), quant or tag, name), *args[1:]]
+        return [*publish_args(stem, configs[stem], load_machine(), quant or tag, name, backend=backend), *args[1:]]
     if not quant and not tag:
         raise ConfigError(f"{model} has no config, so it needs a quant: {model}:QUANT")
-    return [*run_best(model, quant or tag, load_machine()), *args[1:]]
+    return [*run_best(model, quant or tag, load_machine(), backend=backend), *args[1:]]
 
 
 def command_line(argv):
     """the program and arguments that argv stands for."""
     if argv[0] == "core":
         return [str(CORE), *argv[1:]]
-    words = 2 if argv[0] == "data" else 1
+    words = 2 if argv[0] in ("data", "ara") else 1
     name, rest = " ".join(argv[:words]), argv[words:]
     if name not in COMMANDS:
         fail(f"unknown command: {name}")

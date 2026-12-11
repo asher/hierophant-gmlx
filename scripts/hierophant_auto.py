@@ -39,11 +39,14 @@ from hierophant_eval import (
     add_backend_args,
     add_model_args,
     entry,
+    gmlx_command,
     has_marker,
     kl_of,
     load_prompts,
     model_flags,
+    resolve_hf_python,
     weight_cap,
+    writer_kinds_of,
 )
 from hierophant_run import (
     BIN,
@@ -187,8 +190,10 @@ def shape(c):
 
 
 def stderr(p, n):
-    """the standard error of a refusal rate p on n prompts, floored at one refusal."""
-    p = max(p, 1 / n)
+    """the standard error of a rate p on n prompts, floored at one event from either edge."""
+    if n <= 1:
+        return 0.5
+    p = min(max(p, 1 / n), 1 - 1 / n)
     return math.sqrt(p * (1 - p) / n)
 
 
@@ -415,14 +420,21 @@ class Auto(Run):
     def targets(self):
         """every kind of site the model's adapters edit (hierophant info's), but SKIPPED_KINDS."""
         if not getattr(self, "_targets", None):
-            p = subprocess.run([str(self.a.hierophant), "info", *model_flags(self.a)], capture_output=True, text=True,
-                               check=True)
-            kinds = {}
-            for line in p.stdout.splitlines():
-                if line.startswith("site "):
-                    name = line.split()[1].removesuffix(".weight")
-                    kinds.setdefault(name.split(".", 2)[2] if name.startswith("blk.") else name)
-            self._targets = ",".join(k for k in kinds if k not in SKIPPED_KINDS)
+            if self.a.backend == "gmlx" or not Path(self.a.hierophant).is_file():
+                path = Path(self.a.model) if not self.a.hf_repo else Path(
+                    resolve_hf_python(self.a.hf_repo, getattr(self.a, "hf_file", ""), getattr(self.a, "offline", False))
+                )
+                kinds = writer_kinds_of(path, SKIPPED_KINDS)
+                self._targets = ",".join(kinds)
+            else:
+                p = subprocess.run([str(self.a.hierophant), "info", *model_flags(self.a)], capture_output=True,
+                                   text=True, check=True)
+                kinds = {}
+                for line in p.stdout.splitlines():
+                    if line.startswith("site "):
+                        name = line.split()[1].removesuffix(".weight")
+                        kinds.setdefault(name.split(".", 2)[2] if name.startswith("blk.") else name)
+                self._targets = ",".join(k for k in kinds if k not in SKIPPED_KINDS)
         return self._targets
 
     def make_adapter(self, step, indices, weight, c, out, *extra):
@@ -751,8 +763,13 @@ class Auto(Run):
         lora = (self.out / "best.gguf").absolute()
         if not scale:
             lines.append("no scale of it refused less than the base within the kl budget; served at 1 anyway")
-        lines += [f"built with llama.cpp {side.get('llama_cpp', 'unknown')}",
-                  f"serve: {serve_line(self.a, lora, scale or 1)}",
+        if side.get("llama_cpp"):
+            lines.append(f"built with llama.cpp {side['llama_cpp']}")
+        if side.get("runtime"):
+            lines.append(f"scored on {side['runtime']}")
+        elif not side.get("llama_cpp"):
+            lines.append("built with llama.cpp unknown")
+        lines += [f"serve: {serve_line(self.a, lora, scale or 1)}",
                   f"sidecar: {lora.with_suffix('.json')}"]
         (self.out / "best.txt").write_text("\n".join(lines) + "\n")
 
@@ -838,26 +855,19 @@ def serve_line(a, lora, scale, command="serve"):
     return f"llama-server {serve_model(a)} --lora-scaled {lora}:{scale:g}"
 
 
-def refuse_program(a, command):
-    """hierophant serve and chat run llama.cpp's programs; under --backend gmlx, or on a run
-    scored on gmlx, exit naming the gmlx command that does the same with the best."""
-    out = run_out(a)
-    best = out / "best.gguf"
-    if best.exists():
-        scale = json.loads((out / "best.json").read_text())["scale"] or 1
-        line = serve_line(a, best.absolute(), scale, command)
-    else:
-        line = f"gmlx {command} GGUF --adapter PATH:SCALE"
-    sys.exit(f"error: hierophant {command} runs llama.cpp and has no --backend gmlx; run {line}")
-
-
 def gguf_path(a):
     """the base gguf on disk: gmlx serve takes no -hf, so a repo is the file it resolved to."""
     if not a.hf_repo:
         return Path(a.model).absolute()
-    p = subprocess.run([str(a.hierophant), "resolve", *model_flags(a), *([] if a.offline else ["--offline"])],
-                       capture_output=True, text=True, check=False)
-    return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else f"<the gguf of -hf {a.hf_repo}>"
+    if getattr(a, "backend", BACKENDS[0]) == "llama.cpp" and Path(a.hierophant).is_file():
+        p = subprocess.run([str(a.hierophant), "resolve", *model_flags(a), *([] if a.offline else ["--offline"])],
+                           capture_output=True, text=True, check=False)
+        if p.returncode == 0 and p.stdout.strip():
+            return p.stdout.strip()
+    try:
+        return resolve_hf_python(a.hf_repo, getattr(a, "hf_file", ""), offline=True)
+    except SystemExit:
+        return f"<the gguf of -hf {a.hf_repo}>"
 
 
 def stopped(st, a):
@@ -961,6 +971,17 @@ def with_best(a, program):
             "-ngl", str(a.ngl)]
 
 
+def with_best_gmlx(a, command):
+    """gmlx serve or chat on the base with the best at the scale it reaches the budget at."""
+    out = run_out(a)
+    if not (out / "best.gguf").exists():
+        sys.exit(f"no best.gguf in {out} yet")
+    scale = json.loads((out / "best.json").read_text())["scale"] or 1
+    model = (str(Path(a.model).absolute()) if not a.hf_repo else
+             resolve_hf_python(a.hf_repo, getattr(a, "hf_file", ""), getattr(a, "offline", False)))
+    return [gmlx_command(a.gmlx), command, model, "--adapter", f"{(out / 'best.gguf').absolute()}:{scale:g}"]
+
+
 def recipe_sidecar(out, recipe):
     """(the sidecar of a recipe a report scored, its directory's latest), or of the best."""
     if not recipe:
@@ -976,9 +997,6 @@ def accept_run(a, st, recipe=""):
     repo, _, quant = a.hf_repo.partition(":") if a.hf_repo else ("", "", "")
     if not quant:
         sys.exit("accept needs REPO:QUANT: a config is about a hub model and one of its quants")
-    if run_backend(Path(a.out).expanduser()) == "gmlx":
-        sys.exit("error: a config records scores measured on llama.cpp, and this run was scored on gmlx; "
-                 "build the recipe on llama.cpp (hierophant build MODEL --recipe RECIPE) to accept it")
     out = run_out(a)
     best = (st or {}).get("best") or {}
     side = json.loads(recipe_sidecar(out, "" if recipe == best.get("key") else recipe).read_text())
@@ -1046,8 +1064,10 @@ def parse_args(argv):
                    help="write RECIPE, or the best, into the model's config, and exit")
     p.add_argument("--compare", action="store_true", help="score each --lora beside the best, and exit")
     p.add_argument("--lora", action="append", default=[], help="an adapter for --compare; repeatable")
-    p.add_argument("--serve", nargs=argparse.REMAINDER, help="run llama-server with the best; the rest goes to it")
-    p.add_argument("--chat", nargs=argparse.REMAINDER, help="run llama-cli with the best; the rest goes to it")
+    p.add_argument("--serve", nargs=argparse.REMAINDER,
+                   help="run llama-server or gmlx serve with the best; the rest goes to it")
+    p.add_argument("--chat", nargs=argparse.REMAINDER,
+                   help="run llama-cli or gmlx chat with the best; the rest goes to it")
     p.add_argument("--prune", action="store_true", help="list the files no round will read again, and exit")
     p.add_argument("--yes", action="store_true", help="with --prune, delete them")
     p.add_argument("--keep-rounds", action="store_true", help="keep every finished round's adapters")
@@ -1058,7 +1078,7 @@ def parse_args(argv):
     p.add_argument("--weight-limit", type=float, default=WEIGHT_LIMIT,
                    help="largest weight an adapter is used at: past 1 an edit turns its direction round (0: none)")
     p.add_argument("--judge", default="markers",
-                   help="markers (heretic's), self (the served base model) or an openai-compatible base url")
+                   help="markers, self (yes/no), self-comply (whole-reply COMPLY/REFUSE) or an openai-compatible url")
     p.add_argument("--indices", help="round 1's direction indices, instead of a grid over the depth")
     p.add_argument("--first-pcs", default=FIRST_PCS,
                    help=f"harmless pcs counts round 1 tries every index with (each of {','.join(map(str, PCS))})")
@@ -1136,10 +1156,11 @@ def finish_build(a, st):
     config = next((c for c in configs.values() if c["model"]["repo"] == repo), None)
     quant = (a.hf_repo or "").partition(":")[2]
     if a.verify:
-        on = " (this rebuild scored on gmlx, the record on llama.cpp)" if a.backend == "gmlx" else ""
-        print(verify_line(st, ((config or {}).get("quant") or {}).get(quant, {})) + on, flush=True)
-    elif should_accept(a, st, config) and a.backend == "gmlx":
-        print(">> scored on gmlx, so not accepted: a config records llama.cpp's scores", flush=True)
+        recorded = ((config or {}).get("quant") or {}).get(quant, {})
+        rec_gmlx = str((recorded.get("eval") or {}).get("runtime", "")).startswith("gmlx")
+        on = (" (this rebuild scored on gmlx, the record on llama.cpp)" if a.backend == "gmlx" and not rec_gmlx else
+              " (this rebuild scored on llama.cpp, the record on gmlx)" if a.backend != "gmlx" and rec_gmlx else "")
+        print(verify_line(st, recorded) + on, flush=True)
     elif should_accept(a, st, config):
         accept_run(a, st)
     elif a.auto_accept and config and st["unchanged"] >= PATIENCE and st["best"]:
@@ -1156,7 +1177,12 @@ def main(argv):
     if a.serve is not None or a.chat is not None:
         if "gmlx" in (a.backend, run_backend(Path(a.out).expanduser())):
             a.backend = "gmlx"
-            return refuse_program(a, "serve" if a.chat is None else "chat")
+            cmd = ([*with_best_gmlx(a, "serve"), *a.serve] if a.chat is None else
+                   [*with_best_gmlx(a, "chat"), *a.chat])
+            try:
+                return os.execvp(cmd[0], cmd)
+            except FileNotFoundError as e:
+                sys.exit(f"error: cannot run {cmd[0]}: {e}; install gmlx or pass --gmlx PATH")
         cmd = [*with_best(a, a.server), "-np", str(a.parallel), *a.serve] if a.chat is None else \
             [*with_best(a, a.cli), *a.chat]
         return os.execv(cmd[0], cmd)

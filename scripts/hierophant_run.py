@@ -55,8 +55,9 @@ class Run:
 
     def serve(self, max_tokens=None):
         a = self.a
+        cache_flag = [] if getattr(a, "gmlx_cache", True) else ["--no-gmlx-cache"]
         return ["-ngl", a.ngl, "-np", a.parallel, "--server", a.server, "--hierophant", a.hierophant,
-                "--backend", a.backend, "--gmlx", a.gmlx, "--max-tokens", max_tokens or a.max_tokens]
+                "--backend", a.backend, "--gmlx", a.gmlx, *cache_flag, "--max-tokens", max_tokens or a.max_tokens]
 
     def sh(self, step, *cmd):
         """run a command, streaming its output to the step's log and, with echo, the terminal;

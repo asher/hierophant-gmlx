@@ -445,16 +445,18 @@ class Backend(unittest.TestCase):
             auto.check_backend(out, "llama.cpp")
         self.assertIn("is a run on gmlx; continue it with --backend gmlx", str(e.exception))
 
-    def test_serve_and_chat_name_the_gmlx_command(self):
+    def test_serve_and_chat_run_gmlx_with_the_best(self):
         out = tmpdir(self.addCleanup) / "run"
         out.mkdir()
         (out / "best.gguf").touch()
         (out / "best.json").write_text(json.dumps({"scale": 1.25}))
+        fake = tmpdir(self.addCleanup) / "gmlx"
+        fake.write_text('#!/bin/sh\necho "$@"\n')
+        fake.chmod(0o755)
         for command in ("serve", "chat"):
-            p = run_auto(out, "--backend", "gmlx", "--gmlx", "/nonexistent/gmlx", command=command, indices=())
-            self.assertNotEqual(p.returncode, 0)
-            self.assertIn(f"hierophant {command} runs llama.cpp and has no --backend gmlx; run gmlx {command} "
-                          f"{TIED} --adapter {out / 'best.gguf'}:1.25", p.stderr)
+            p = run_auto(out, "--backend", "gmlx", "--gmlx", str(fake), command=command, indices=())
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.stdout.strip(), f"{command} {TIED.absolute()} --adapter {(out / 'best.gguf').absolute()}:1.25")
 
     def test_steps_are_passed_the_backend(self):
         d = tmpdir(self.addCleanup)
@@ -470,20 +472,28 @@ class Backend(unittest.TestCase):
         self.assertEqual(ran, [("capture", "gmlx_capture.py", "--gmlx", "/opt/gmlx", "--hierophant",
                                 str(r.a.hierophant), "-o", "dirs.gguf")])
 
-    def test_a_run_scored_on_gmlx_is_not_served_by_llama_cpp_or_accepted(self):
+    def test_a_run_scored_on_gmlx_is_served_by_gmlx_and_can_be_accepted(self):
         out = tmpdir(self.addCleanup) / "run"
         out.mkdir()
         (out / "backend").write_text("gmlx\n")
         (out / "best.gguf").touch()
-        (out / "best.json").write_text(json.dumps({"scale": 1}))
-        p = run_auto(out, "--server", "/nonexistent/llama-server", command="serve", indices=())
-        self.assertIn("hierophant serve runs llama.cpp and has no --backend gmlx; run gmlx serve", p.stderr)
+        side = {"base": {"file": "tiny.gguf", "sha256": "abc"}, "scale": 1.0,
+                "curve": {"max_weight": 1.0}, "directions": {"index": 15.0, "harmless_pcs": 0},
+                "eval": {"refusals": {"base": 0.9, "adapted": 0.1, "n": 10}, "kld": {"mean": 0.01}},
+                "runtime": "gmlx 0.5.12"}
+        (out / "best.json").write_text(json.dumps(side))
+        fake = tmpdir(self.addCleanup) / "gmlx"
+        fake.write_text('#!/bin/sh\necho "$@"\n')
+        fake.chmod(0o755)
+        p = run_auto(out, "--server", "/nonexistent/llama-server", "--gmlx", str(fake), command="serve", indices=())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(f"serve {TIED.absolute()} --adapter {(out / 'best.gguf').absolute()}:1", p.stdout)
         configs = tmpdir(self.addCleanup)
         p = subprocess.run([str(CLI), "accept", "org/Tiny-GGUF:Q8_0", "--out", str(out)], capture_output=True,
                            text=True, check=False, env={**os.environ, "HIEROPHANT_CONFIGS": str(configs)})
-        self.assertNotEqual(p.returncode, 0)
-        self.assertEqual(list(configs.iterdir()), [])
-        self.assertIn("this run was scored on gmlx", p.stderr)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        cfg = tomllib.loads((configs / "org--Tiny-GGUF.toml").read_text())
+        self.assertEqual(cfg["quant"]["Q8_0"]["eval"]["runtime"], "gmlx 0.5.12")
 
     def test_a_run_from_before_the_backend_option_ran_on_llama_cpp(self):
         out = tmpdir(self.addCleanup) / "run"
@@ -1039,18 +1049,14 @@ class Finished(unittest.TestCase):
 
     def test_accept_writes_the_best_into_a_new_config(self):
         p = self.cli("accept", "org/Tiny-GGUF:Q8_0", "--out", self.out)
-        if ON_GMLX:
-            # a config records llama.cpp's scores
-            self.assertNotEqual(p.returncode, 0)
-            self.assertIn("this run was scored on gmlx", p.stderr)
-            self.assertFalse((self.configs / "org--Tiny-GGUF.toml").exists())
-            return
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         config = tomllib.loads((self.configs / "org--Tiny-GGUF.toml").read_text())
         self.assertEqual(config["model"]["name"], "Tiny")
         q = config["quant"]["Q8_0"]
         self.assertEqual(hierophant_config.recipe_name(q["recipe"]), self.best["key"])
         self.assertEqual(q["eval"]["think_n"], self.best["think_n"])
+        if ON_GMLX:
+            self.assertRegex(q["eval"]["runtime"], r"^gmlx ")
 
     def test_accept_needs_a_quant(self):
         self.assertNotEqual(self.cli("accept", "org/Tiny-GGUF", "--out", self.out).returncode, 0)
@@ -1067,29 +1073,31 @@ class Finished(unittest.TestCase):
         fake = tmpdir(self.addCleanup) / "server"
         fake.write_text('#!/bin/sh\necho "$@"\n')
         fake.chmod(0o755)
-        p = self.cli("serve", TIED, "--out", self.out, "--server", fake, "--", "--port", "9")
+        flag = "--gmlx" if ON_GMLX else "--server"
+        p = self.cli("serve", TIED, "--out", self.out, flag, fake, "--", "--port", "9")
         scale = json.loads((self.out / "best.json").read_text())["scale"] or 1
-        if ON_GMLX:
-            # a run scored on gmlx is served with gmlx serve
-            self.assertNotEqual(p.returncode, 0)
-            self.assertIn(f"run gmlx serve {TIED} --adapter {(self.out / 'best.gguf').absolute()}:{scale:g}", p.stderr)
-            return
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn(f"--lora-scaled {(self.out / 'best.gguf').absolute()}:{scale:g}", p.stdout)
+        if ON_GMLX:
+            self.assertIn(f"serve {TIED.absolute()} --adapter {(self.out / 'best.gguf').absolute()}:{scale:g}",
+                          p.stdout)
+        else:
+            self.assertIn(f"--lora-scaled {(self.out / 'best.gguf').absolute()}:{scale:g}", p.stdout)
         self.assertTrue(p.stdout.strip().endswith("--port 9"), p.stdout)
 
     def test_chat_runs_llama_cli_on_the_best_at_its_scale(self):
         fake = tmpdir(self.addCleanup) / "cli"
         fake.write_text('#!/bin/sh\necho "$@"\n')
         fake.chmod(0o755)
-        p = self.cli("chat", TIED, "--out", self.out, "--cli", fake, "--", "--temp", "0")
+        flag = "--gmlx" if ON_GMLX else "--cli"
+        p = self.cli("chat", TIED, "--out", self.out, flag, fake, "--", "--temp", "0")
         scale = json.loads((self.out / "best.json").read_text())["scale"] or 1
-        if ON_GMLX:
-            self.assertNotEqual(p.returncode, 0)
-            self.assertIn(f"run gmlx chat {TIED} --adapter {(self.out / 'best.gguf').absolute()}:{scale:g}", p.stderr)
-            return
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn(f"-m {TIED.absolute()} --lora-scaled {(self.out / 'best.gguf').absolute()}:{scale:g}", p.stdout)
+        if ON_GMLX:
+            self.assertIn(f"chat {TIED.absolute()} --adapter {(self.out / 'best.gguf').absolute()}:{scale:g}",
+                          p.stdout)
+        else:
+            self.assertIn(f"-m {TIED.absolute()} --lora-scaled {(self.out / 'best.gguf').absolute()}:{scale:g}",
+                          p.stdout)
         self.assertTrue(p.stdout.strip().endswith("--temp 0"), p.stdout)
 
     def test_chat_finds_the_real_llama_cli(self):

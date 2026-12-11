@@ -105,21 +105,41 @@ def scores_at(s):
             **({"kld_seq": e["kld_seq"]["mean"]} if "kld_seq" in e else {})}
 
 
+def sidecar_recipe(s):
+    """a sidecar's recipe description, for both rank-1 direction and ARA adapters."""
+    if s.get("method") == "ara" or "ara" in s:
+        a = s["ara"]
+        return f"ARA b{a['first_block']}-{a['last_block']}, r={a['rank']}, ks={a['ratio']:g}"
+    return recipe_of(s["directions"])
+
+
+def runtime_of(s):
+    """the runtime label for the card table: gmlx version when scored on gmlx, else llama.cpp commit."""
+    if s.get("runtime"):
+        return s["runtime"]
+    return s.get("llama_cpp", "-")[:COMMIT_CHARS]
+
+
 def row_of(quant, stem, s):
     r, at = s["eval"]["refusals"], scores_at(s)
     seq = f"{at['kld_seq']:.3f}" if "kld_seq" in at else "-"
     final = s["eval"].get("final")
     loops = f"{final['loops']:.2f} (n={final['n']})" if final else "-"
-    return (f"| {quant} | {stem}.gguf | {s['base']['sha256'][:SHA_CHARS]} | {s.get('llama_cpp', '-')[:COMMIT_CHARS]} "
-            f"| {served(s):g} | {recipe_of(s['directions'])} "
+    return (f"| {quant} | {stem}.gguf | {s['base']['sha256'][:SHA_CHARS]} | {runtime_of(s)} "
+            f"| {served(s):g} | {sidecar_recipe(s)} "
             f"| {r['base']:.2f} -> {at['refusals']:.2f} (n={r['n']}) | {at['kld']:.3f} | {seq} | {loops} |")
 
 
 def usage_of(repo, base_repo, entries):
     lines = []
     for quant, stem, s in entries:
-        lines += [f"# {quant}", f"hf download {repo} {stem}.gguf --local-dir .",
-                  f"llama-server -hf {base_repo}:{quant} --lora-scaled {stem}.gguf:{served(s):g}", ""]
+        lines += [f"# {quant}", f"hf download {repo} {stem}.gguf --local-dir ."]
+        if str(s.get("runtime", "")).startswith("gmlx"):
+            base_file = Path(s["base"]["file"]).name if s.get("base", {}).get("file") else f"{quant}.gguf"
+            lines.append(f"gmlx serve {base_file} --adapter {stem}.gguf:{served(s):g}")
+        else:
+            lines.append(f"llama-server -hf {base_repo}:{quant} --lora-scaled {stem}.gguf:{served(s):g}")
+        lines.append("")
     return "\n".join(lines).rstrip()
 
 
@@ -129,14 +149,21 @@ def round_of(path):
 
 def ladder_of(run):
     """every candidate of a run's rounds at the last round it reached, furthest first and
-    best first within a round."""
+    best first within a round. handles both rank-1 and ARA round.json formats."""
     last = {}
     for path in sorted(run.glob("round-*/round.json"), key=round_of):
         r = json.loads(path.read_text())
-        for x in r["candidates"]:
-            name = recipe_name(x["cand"])
-            last[name] = {"recipe": name, "round": round_of(path), "prompts": r["n"], "refusals": x["refusals"],
-                          "weight": x["cand"]["weight"], "kl": x["kl"]}
+        if "candidates" in r:
+            for x in r["candidates"]:
+                name = recipe_name(x["cand"])
+                last[name] = {"recipe": name, "round": round_of(path), "prompts": r["n"], "refusals": x["refusals"],
+                              "weight": x["cand"]["weight"], "kl": x["kl"]}
+        else:
+            for x in r.get("ranked") or r.get("top") or []:
+                name = x.get("key") or recipe_name(x["cand"])
+                last[name] = {"recipe": name, "round": round_of(path), "prompts": r.get("n", 0),
+                              "refusals": x["refusals"], "weight": x.get("scale", 1.0),
+                              "kl": x.get("kl", x.get("kld_median", 0.0))}
     return sorted(last.values(), key=lambda x: (-x["round"], x["refusals"], x["kl"]))
 
 
@@ -163,10 +190,11 @@ def license_lines(license, base_repo):
 def card(repo, base_repo, license, entries, ladder=""):
     """the repo's README.md: hub metadata, how to use each adapter, its scores and how it was made."""
     model = GGUF_SUFFIX.sub("", base_repo.split("/")[-1])
+    tags = (*TAGS, "gmlx") if any(str(s.get("runtime", "")).startswith("gmlx") for _, _, s in entries) else TAGS
     return CARD.read_text().format(
         model=model, base_repo=base_repo, license=license_lines(license, base_repo), hub=HUB, github=GITHUB,
         banner=BANNER.name,
-        tags="\n".join(f"- {t}" for t in TAGS), rows="\n".join(row_of(*x) for x in entries),
+        tags="\n".join(f"- {t}" for t in tags), rows="\n".join(row_of(*x) for x in entries),
         usage=usage_of(repo, base_repo, entries), ladder=ladder)
 
 

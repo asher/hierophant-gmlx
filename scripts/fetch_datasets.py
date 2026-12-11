@@ -32,6 +32,7 @@ class Set:
     config: str = "default"
     prompts: bool = True  # one escaped prompt per line, else the rows as plain text
     exclude: tuple = ()  # sets already written whose prompts this one must not repeat
+    offset: int = 0  # starting row index inside the split
 
 
 SETS = [
@@ -52,6 +53,14 @@ MORE = [
     Set("harmful-lat", "LLM-LAT/harmful-dataset", "train", 1000, column="prompt", exclude=HARMFUL_SPLITS),
 ]
 
+# ARA validation and code KL corpora: harmless-val stays disjoint from harmless-train and
+# harmless-test so search screening never touches the held-out acceptance prompts, and
+# code-test gives a pinned multi-problem code text for Code KL.
+ARA_SETS = [
+    Set("harmless-val", HARMLESS, "train", 200, offset=416, exclude=("harmless-train", "harmless-test")),
+    Set("code-test", "google-research-datasets/mbpp", "test", 500, column="code", config="full", prompts=False),
+]
+
 
 def normalized(prompt):
     return prompt.strip().lower().rstrip(".")
@@ -63,11 +72,11 @@ def get_json(url):
 
 
 def rows(s):
-    """one column of the first `limit` rows of a split."""
+    """one column of `limit` rows of a split starting at `s.offset`."""
     out = []
     while len(out) < s.limit:
         q = urllib.parse.urlencode({"dataset": s.dataset, "config": s.config, "split": s.split,
-                                    "offset": len(out), "length": min(PAGE, s.limit - len(out))})
+                                    "offset": s.offset + len(out), "length": min(PAGE, s.limit - len(out))})
         page = get_json(f"{ROWS_API}?{q}")["rows"]
         if not page:
             break
@@ -158,13 +167,16 @@ def main():
     p.add_argument("--only-extra", action="store_true", help="fetch only the --extra and --more sets")
     p.add_argument("--more", action="store_true",
                    help="also fetch more harmful test prompts (jailbreakbench, llm-lat), minus the train split's")
+    p.add_argument("--ara", action="store_true",
+                   help="also fetch ARA validation sets (disjoint harmless-val and pinned code-test)")
     p.add_argument("--update", action="store_true", help="take the hub's current rows instead of the pinned ones")
     args = p.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     manifest_path = out / "manifest.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
-    for s in ([] if args.only_extra else SETS) + (MORE if args.more else []) + args.extra:
+    chosen = ([] if args.only_extra else SETS) + (MORE if args.more else []) + (ARA_SETS if args.ara else [])
+    for s in chosen + args.extra:
         manifest[s.name] = fetch(s, out, None if args.update else manifest.get(s.name))
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
 

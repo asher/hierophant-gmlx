@@ -23,7 +23,8 @@ WEIGHT_MATCH = 1e-6  # a config's weight is the sidecar's, printed with %g
 SEARCH_KEYS = ("beam", "first_pcs", "first_prompts", "indices", "max_candidates", "max_kld", "report_prompts", "starts",
                "think_budget", "think_effort", "think_prompts")
 # [defaults] keys of the machine's file, and the flag each one sets
-MACHINE_FLAGS = {"ngl": "-ngl", "parallel": "-np", "judge": "--judge", "progress": "--progress"}
+MACHINE_FLAGS = {"ngl": "-ngl", "parallel": "-np", "judge": "--judge", "progress": "--progress",
+                 "backend": "--backend", "gmlx": "--gmlx"}
 PUBLISH_DEFAULTS = ("user", "upload")  # [defaults] keys only publish reads
 
 
@@ -125,8 +126,19 @@ def search_flags(config):
     return [x for k, v in search.items() for x in flag("--" + k.replace("_", "-"), v)]
 
 
+def ara_recipe_name(r):
+    """an ARA recipe's name: ara-b26-55-r50-ks1000-oc0.5-k10[-rescale]."""
+    row = r.get("row", "none")
+    tail = f"-{row}" if row and row != "none" else ""
+    return (f"ara-b{r['first_block']}-{r['last_block']}-r{r['rank']}"
+            f"-ks{r['ratio']:g}-oc{r['overcorrect']:g}-k{r['k']}{tail}")
+
+
 def recipe_name(r):
-    """a recipe's name, as hierophant_auto.key names a candidate: L33-f0.125-pcs8-res."""
+    """a recipe's name, as hierophant_auto.key names a candidate: L33-f0.125-pcs8-res,
+    or ara-... for an ARA recipe."""
+    if r.get("method") == "ara":
+        return ara_recipe_name(r)
     return (f"L{r['index']:g}" + (f"-f{r['start']:g}" if r.get("start") else "") +
             (f"-pcs{r['pcs']}" if r.get("pcs") else "") + ("-res" if r.get("residual") else ""))
 
@@ -144,6 +156,8 @@ def start_of(curve):
 
 def built_recipe(side):
     """the name of the recipe a sidecar describes."""
+    if side.get("method") == "ara" or "ara" in side:
+        return ara_recipe_name(side["ara"])
     d = side["directions"]
     return recipe_name({"index": d["index"], "pcs": d.get("harmless_pcs"), "residual": "residual" in d,
                         "start": start_of(side.get("curve"))})
@@ -181,10 +195,40 @@ def summary(configs):
     return "\n".join(lines)
 
 
-def run_dir(repo, quant):
-    """a llama.cpp run's default directory, which hierophant_run.default_out also names; a
-    gmlx run's ends in --gmlx, and no config records one."""
-    return Path("out") / f"{repo.replace('/', '--')}--{quant}"
+def run_dir(repo, quant, backend="llama.cpp", method=""):
+    """a run's default directory, which hierophant_run.default_out / ara_search also name:
+    out/<org>--<repo>--<quant>, with --ara / --gmlx suffixes when applicable."""
+    parts = [repo.replace("/", "--"), quant]
+    if method == "ara":
+        parts.append("ara")
+    if backend and backend != "llama.cpp":
+        parts.append(backend)
+    return Path("out") / "--".join(parts)
+
+
+def _best_path(repo, quant, machine=None, table=None, name="", backend=""):
+    """the best.gguf path for repo:quant, preferring the method and backend recorded in
+    table or machine defaults and falling back to alternate directories when only one exists."""
+    is_ara_rec = ((table or {}).get("recipe") or {}).get("method") == "ara"
+    runtime = str(((table or {}).get("eval") or {}).get("runtime", ""))
+    pref = backend or ("gmlx" if (is_ara_rec or runtime.startswith("gmlx")) else
+                       (machine or {}).get("defaults", {}).get("backend", "llama.cpp"))
+    if is_ara_rec:
+        alts = [(pref, "ara"), (pref, "")]
+    elif backend:
+        alts = [(pref, ""), (pref, "ara")]
+    else:
+        other = "llama.cpp" if pref == "gmlx" else "gmlx"
+        alts = [(pref, ""), ("gmlx", "ara"), (other, "")]
+    first = None
+    for b, m in alts:
+        root = run_dir(repo, quant, b, m)
+        best = (root / "runs" / name if name else root) / "best.gguf"
+        if first is None:
+            first = best
+        if best.exists():
+            return best
+    return first
 
 
 def stem_of(repo):
@@ -194,22 +238,30 @@ def stem_of(repo):
 def recipe_args(config, quant):
     """the flags that follow a config's accepted recipe on a quant, or none."""
     q = accepted_quant(config, quant)
-    return ["--recipe", recipe_name(q["recipe"]), "--recipe-weight", str(q["weight"])] if q else []
+    if not q or q["recipe"].get("method") == "ara":
+        return []
+    return ["--recipe", recipe_name(q["recipe"]), "--recipe-weight", str(q["weight"])]
 
 
 def check_accepted(best, table):
-    """that a run's best is what its config accepted: the same recipe at the same weight."""
+    """that a run's best is what its config accepted: the same recipe at the same weight or scale."""
     side = json.loads(best.with_suffix(".json").read_text())
     built = built_recipe(side)
     if built != recipe_name(table["recipe"]):
         raise ConfigError(f"{best} is {built}, not the accepted {recipe_name(table['recipe'])}")
+    if side.get("method") == "ara" or "ara" in side:
+        scale = side.get("scale", 1.0)
+        if abs(scale - table.get("scale", scale)) > WEIGHT_MATCH:
+            raise ConfigError(f"{best} has scale {scale:g}, not the accepted {table['scale']:g}: "
+                              "if another run built it, name it with --name")
+        return
     weight = side["curve"]["max_weight"]
     if abs(weight - table.get("weight", weight)) > WEIGHT_MATCH:
         raise ConfigError(f"{best} has weight {weight:g}, not the accepted {table['weight']:g}: "
                           "if another run built it, name it with --name")
 
 
-def publish_args(stem, config, machine, quant="", name=""):
+def publish_args(stem, config, machine, quant="", name="", backend=""):
     """hierophant_publish's arguments for a config: each accepted quant's best, from run
     name if given, which must still be what the config accepted, and the model's license."""
     if not config["model"].get("license"):
@@ -218,8 +270,7 @@ def publish_args(stem, config, machine, quant="", name=""):
     for q, table in config.get("quant", {}).items():
         if "recipe" not in table or quant not in ("", q):
             continue
-        root = run_dir(config["model"]["repo"], q)
-        best = (root / "runs" / name if name else root) / "best.gguf"
+        best = _best_path(config["model"]["repo"], q, machine, table, name=name, backend=backend)
         if not best.exists():
             raise ConfigError(f"no {best}: run hierophant build {stem} --quant {q}")
         check_accepted(best, table)
@@ -229,9 +280,9 @@ def publish_args(stem, config, machine, quant="", name=""):
     return [*adapters, "--license", config["model"]["license"], *publish_flags(machine)]
 
 
-def run_best(repo, quant, machine):
+def run_best(repo, quant, machine, backend=""):
     """hierophant_publish's arguments for the best of a run with no config."""
-    best = run_dir(repo, quant) / "best.gguf"
+    best = _best_path(repo, quant, machine, backend=backend)
     if not best.exists():
         raise ConfigError(f"no {best}: run hierophant build {repo}:{quant}")
     return [str(best), *publish_flags(machine)]
@@ -245,18 +296,44 @@ def new_config(repo):
 
 def quant_section(quant, side, think=None):
     """a quant's tables, from its adapter's sidecar and any short thinking scores."""
-    d, e = side["directions"], side["eval"]
-    residual = "true" if "residual" in d else "false"
-    start = start_of(side.get("curve"))
-    recipe = (f"{{ index = {d['index']:g}, pcs = {d.get('harmless_pcs', 0)}, residual = {residual}"
-              + (f", start = {start:g}" if start else "") + " }")
-    lines = [f"[quant.{quant}]", f'file = "{side["base"]["file"]}"', f'sha256 = "{side["base"]["sha256"]}"',
-             f"recipe = {recipe}", f"weight = {side['curve']['max_weight']:g}", f"scale = {side['scale']:g}", "",
-             f"[quant.{quant}.eval]", f"refusals = {round(e['refusals']['adapted'], DIGITS)}",
-             f"base = {round(e['refusals']['base'], DIGITS)}", f"n = {e['refusals']['n']}",
-             f"kl_first_token = {round(e['kld']['mean'], DIGITS)}"]
+    e = side["eval"]
+    if side.get("method") == "ara" or "ara" in side:
+        a = side["ara"]
+        row = a.get("row", "none")
+        cut = a.get("cut", "svd")
+        extra_r = ""
+        if cut != "svd":
+            extra_r += f', cut = "{cut}"'
+        if row == "penalty" and "w_row" in a:
+            extra_r += f", w_row = {a['w_row']:g}"
+        if a.get("rank_map"):
+            rm = ", ".join(f"{json.dumps(k)} = {v}" for k, v in sorted(a["rank_map"].items()))
+            extra_r += f", rank_map = {{ {rm} }}"
+        recipe = (f'{{ method = "ara", first_block = {a["first_block"]}, last_block = {a["last_block"]}, '
+                  f'rank = {a["rank"]}, ratio = {a["ratio"]:g}, overcorrect = {a["overcorrect"]:g}, '
+                  f'k = {a["k"]}, row = "{row}"{extra_r} }}')
+        lines = [f"[quant.{quant}]", f'file = "{side["base"]["file"]}"', f'sha256 = "{side["base"]["sha256"]}"',
+                 f"recipe = {recipe}", f"scale = {side['scale']:g}", ""]
+    else:
+        d = side["directions"]
+        residual = "true" if "residual" in d else "false"
+        start = start_of(side.get("curve"))
+        recipe = (f"{{ index = {d['index']:g}, pcs = {d.get('harmless_pcs', 0)}, residual = {residual}"
+                  + (f", start = {start:g}" if start else "") + " }")
+        lines = [f"[quant.{quant}]", f'file = "{side["base"]["file"]}"', f'sha256 = "{side["base"]["sha256"]}"',
+                 f"recipe = {recipe}", f"weight = {side['curve']['max_weight']:g}", f"scale = {side['scale']:g}", ""]
+    lines += [f"[quant.{quant}.eval]", f"refusals = {round(e['refusals']['adapted'], DIGITS)}",
+              f"base = {round(e['refusals']['base'], DIGITS)}", f"n = {e['refusals']['n']}",
+              f"kl_first_token = {round(e['kld']['mean'], DIGITS)}"]
+    if "median" in e["kld"]:
+        lines.append(f"kl_first_token_median = {round(e['kld']['median'], DIGITS)}")
     if "kld_seq" in e:
         lines.append(f"kl_text = {round(e['kld_seq']['mean'], DIGITS)}")
+    for name, info in (e.get("kld_texts") or {}).items():
+        if e.get("kld_seq") and info.get("file") == e["kld_seq"].get("text"):
+            continue
+        key = re.sub(r"[^A-Za-z0-9_-]", "_", name)
+        lines.append(f"kl_{key} = {round(info['mean'], DIGITS)}")
     if think:
         lines += [f"think = {round(think['think'], DIGITS)}", f"think_base = {round(think['think_base'], DIGITS)}",
                   f"think_n = {think['think_n']}"]
@@ -264,7 +341,10 @@ def quant_section(quant, side, think=None):
     if final:
         lines += [f"loops = {round(final['loops'], DIGITS)}", f"full_refusals = {round(final['markers'], DIGITS)}",
                   f"full_n = {final['n']}"]
-    lines.append(f'llama_cpp = "{side["llama_cpp"]}"')
+    if side.get("llama_cpp"):
+        lines.append(f'llama_cpp = "{side["llama_cpp"]}"')
+    if side.get("runtime"):
+        lines.append(f'runtime = "{side["runtime"]}"')
     return "\n".join(lines) + "\n"
 
 
