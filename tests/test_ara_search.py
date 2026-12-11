@@ -229,6 +229,19 @@ class AraSearchUnits(unittest.TestCase):
         self.assertLessEqual(len(r2), 12)
         self.assertTrue(all(asrc.candidate_key(c) not in seen for c in r2))
 
+        # expert_rank flows through round1/refine and isolates candidate_key cleanly
+        import hierophant_config as cfg
+
+        ce8 = asrc.round1_candidates(64, n_loss=2, n_ranges=2, expert_rank=8, seed=7)
+        ce16 = asrc.round1_candidates(64, n_loss=2, n_ranges=2, expert_rank=16, seed=7)
+        self.assertTrue(all(c["expert_rank"] == 8 for c in ce8))
+        self.assertIn("-er8-", asrc.candidate_key(ce8[0]))
+        self.assertEqual(asrc.candidate_key(ce8[0]), cfg.ara_recipe_name(ce8[0]))
+        self.assertNotEqual(asrc.candidate_key(ce8[0]), asrc.candidate_key(ce16[0]))
+        r_ref = asrc.refine_candidates(ce8, 64, 2, {asrc.candidate_key(c) for c in ce8},
+                                       n_loss=2, n_ranges=2, expert_rank=16, seed=7)
+        self.assertTrue(all(c["expert_rank"] == 16 and "-er16-" in asrc.candidate_key(c) for c in r_ref))
+
     def test_kl_first_calibration_and_top6_selection(self):
         import ara_search as asrc
 
@@ -348,6 +361,7 @@ class GmlxFirstClassPolish(unittest.TestCase):
             ("hierophant.ara.first_block", KV_U32, 26),
             ("hierophant.ara.last_block", KV_U32, 55),
             ("hierophant.ara.rank", KV_U32, 50),
+            ("hierophant.ara.expert_rank", KV_U32, 8),
             ("hierophant.ara.ratio", KV_F32, 1000.0),
             ("hierophant.ara.overcorrect", KV_F32, 0.5),
             ("hierophant.ara.k", KV_U32, 10),
@@ -357,6 +371,8 @@ class GmlxFirstClassPolish(unittest.TestCase):
         ], [
             ("blk.26.ffn_down.weight.lora_a", [4, 2], TYPE_F16, bytes(16)),
             ("blk.26.ffn_down.weight.lora_b", [2, 4], TYPE_F16, bytes(16)),
+            ("blk.26.ffn_down_exps.weight.lora_a", [4, 3, 2], TYPE_F16, bytes(48)),
+            ("blk.26.ffn_down_exps.weight.lora_b", [3, 4, 2], TYPE_F16, bytes(48)),
         ])
         self.assertEqual(ev.max_scale_of(ara_gguf, 1.0), math.inf)
 
@@ -377,12 +393,14 @@ class GmlxFirstClassPolish(unittest.TestCase):
         side = ev.sidecar(args, ara_gguf, "a" * 64, [base, chosen], chosen, ["p"] * 10, ["g"] * 10,
                           runtime="gmlx 0.5.12")
         self.assertEqual(side["method"], "ara")
+        self.assertEqual(side["rank"], 3)
         self.assertEqual(side["runtime"], "gmlx 0.5.12")
         self.assertEqual(side["eval"]["kld"]["median"], 0.003)
 
         cfg_path = cfg.accept("org/M-GGUF", "Q8_0", side, directory=d)
         parsed = tomllib.loads(cfg_path.read_text())
         self.assertEqual(parsed["quant"]["Q8_0"]["recipe"]["method"], "ara")
+        self.assertEqual(parsed["quant"]["Q8_0"]["recipe"]["expert_rank"], 8)
         self.assertEqual(parsed["quant"]["Q8_0"]["recipe"]["rank_map"],
                          {"shortconv.out_proj": 10, "ffn_down": 16})
         self.assertEqual(parsed["quant"]["Q8_0"]["eval"]["runtime"], "gmlx 0.5.12")
@@ -414,6 +432,13 @@ class GmlxFirstClassPolish(unittest.TestCase):
         parsed["model"]["license"] = "mit"
         p_args = cfg.publish_args("org--M-GGUF", parsed, {"defaults": {"user": "me"}})
         self.assertEqual(p_args[0], str(run / "best.gguf"))
+
+        # check_accepted rejects mismatched expert_rank, cut, or rank_map
+        for bad_field, bad_val in (("expert_rank", 16), ("cut", "warm"), ("rank_map", {"ffn_down": 8})):
+            bad_table = json.loads(json.dumps(parsed["quant"]["Q8_0"]))
+            bad_table["recipe"][bad_field] = bad_val
+            with self.assertRaises(cfg.ConfigError):
+                cfg.check_accepted(run / "best.gguf", bad_table)
 
     def test_python_writer_kinds_and_hf_cache_fallback(self):
         import hierophant_eval as ev
@@ -456,15 +481,28 @@ class GmlxFirstClassPolish(unittest.TestCase):
         self.assertIn("hierophant-gmlx-", started["comfy"])
 
     def test_ara_cli_subcommands_dispatch(self):
+        import ara_search as asrc
+
+        self.assertNotIn("ffn_down_exps", asrc.DEFAULT_SITES_EXCLUDE)
+        self.assertIn("token_embd", asrc.DEFAULT_SITES_EXCLUDE)
+        self.assertIn("ffn_down_chexps", asrc.DEFAULT_SITES_EXCLUDE)
+
         for args, needle in (
-            (("ara", "fit", "--help"), "--rank-map"),
-            (("ara", "search", "--help"), "--max-strength"),
+            (("ara", "fit", "--help"), "--expert-rank"),
+            (("ara", "search", "--help"), "--expert-rank"),
             (("ara", "judge-check", "--help"), "--min-agreement"),
             (("ara", "step0", "--help"), "--candidate-model"),
         ):
             p = raw([CLI, *args])
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertIn(needle, p.stdout)
+
+        bad_fit = raw([CLI, "ara", "fit", "--capture", "x.st", "-o", "y.gguf", "--expert-rank", "0"])
+        self.assertEqual(bad_fit.returncode, 2)
+        self.assertIn("--expert-rank must be >= 1", bad_fit.stderr)
+        bad_search = raw([CLI, "ara", "search", str(TIED), "--expert-rank", "0"])
+        self.assertEqual(bad_search.returncode, 2)
+        self.assertIn("--expert-rank must be >= 1", bad_search.stderr)
 
         # machine default judge=markers must NOT override ARA's default self-comply
         home = tmpdir(self.addCleanup)

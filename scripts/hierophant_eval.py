@@ -1727,6 +1727,8 @@ def ara_of(kv):
     }
     if "hierophant.ara.w_row" in kv:
         out["w_row"] = float(kv["hierophant.ara.w_row"])
+    if "hierophant.ara.expert_rank" in kv:
+        out["expert_rank"] = int(kv["hierophant.ara.expert_rank"])
     if "hierophant.ara.rank_map" in kv and kv["hierophant.ara.rank_map"]:
         out["rank_map"] = json.loads(kv["hierophant.ara.rank_map"])
     if "hierophant.ara.capture_sha256" in kv:

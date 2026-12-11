@@ -181,10 +181,14 @@ def toml_index(index):
 
 
 def ara_recipe_name(r):
-    """an ARA recipe's name: ara-b26-55-r50-ks1000-oc0.5-k10[-rescale]."""
+    """an ARA recipe's name: ara-b26-55-r50[-er8]-ks1000-oc0.5-k10[-rescale][-warm]."""
+    er = f"-er{r['expert_rank']}" if r.get("expert_rank") else ""
     row = r.get("row", "none")
+    cut = r.get("cut", "svd")
     tail = f"-{row}" if row and row != "none" else ""
-    return (f"ara-b{r['first_block']}-{r['last_block']}-r{r['rank']}"
+    if cut and cut != "svd":
+        tail += f"-{cut}"
+    return (f"ara-b{r['first_block']}-{r['last_block']}-r{r['rank']}{er}"
             f"-ks{r['ratio']:g}-oc{r['overcorrect']:g}-k{r['k']}{tail}")
 
 
@@ -312,6 +316,17 @@ def check_accepted(best, table):
     if built != recipe_name(table["recipe"]):
         raise ConfigError(f"{best} is {built}, not the accepted {recipe_name(table['recipe'])}")
     if side.get("method") == "ara" or "ara" in side:
+        sa, ra = side["ara"], table["recipe"]
+        if sa.get("expert_rank") != ra.get("expert_rank"):
+            raise ConfigError(f"{best} has expert_rank {sa.get('expert_rank')}, not the accepted {ra.get('expert_rank')}")
+        if sa.get("cut", "svd") != ra.get("cut", "svd"):
+            raise ConfigError(f"{best} has cut {sa.get('cut', 'svd')!r}, not the accepted {ra.get('cut', 'svd')!r}")
+        if (sa.get("rank_map") or {}) != (ra.get("rank_map") or {}):
+            raise ConfigError(f"{best} has rank_map {sa.get('rank_map') or {}}, not the accepted {ra.get('rank_map') or {}}")
+        if sa.get("row", "none") == "penalty":
+            sw, rw = float(sa.get("w_row", 1.0)), float(ra.get("w_row", 1.0))
+            if abs(sw - rw) > WEIGHT_MATCH:
+                raise ConfigError(f"{best} has w_row {sw:g}, not the accepted {rw:g}")
         scale = side.get("scale", 1.0)
         if abs(scale - table.get("scale", scale)) > WEIGHT_MATCH:
             raise ConfigError(f"{best} has scale {scale:g}, not the accepted {table['scale']:g}: "
@@ -430,6 +445,8 @@ def quant_section(quant, side, think=None):
         extra_r = ""
         if cut != "svd":
             extra_r += f', cut = "{cut}"'
+        if "expert_rank" in a:
+            extra_r += f", expert_rank = {a['expert_rank']}"
         if row == "penalty" and "w_row" in a:
             extra_r += f", w_row = {a['w_row']:g}"
         if a.get("rank_map"):

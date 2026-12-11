@@ -18,7 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ara_fit import CUT_MODES, ROW_MODES, fit_and_write, fit_capture, parse_rank_map
+from ara_fit import CUT_MODES, DEFAULT_EXPERT_RANK, ROW_MODES, fit_and_write, fit_capture, parse_rank_map
 from gguf_lite import Reader
 from gmlx_capture import run_site_capture, write_jsonl
 from hierophant_auto import (
@@ -33,7 +33,7 @@ from hierophant_auto import (
     serve_line,
     stderr,
 )
-from hierophant_config import accept as config_accept
+from hierophant_config import accept as config_accept, ara_recipe_name
 from hierophant_eval import (
     OFF,
     Cache,
@@ -91,7 +91,7 @@ DEFAULT_SCREEN_CHAT_MEAN = 0.08  # screen mean chat KL cap
 DEFAULT_MAX_WIKITEXT_KL = 0.004
 DEFAULT_MAX_CODE_KL = 0.019
 DEFAULT_MAX_LOOPS = 0.15
-DEFAULT_SITES_EXCLUDE = ("token_embd", "ffn_down_exps", "ffn_down_chexps")
+DEFAULT_SITES_EXCLUDE = ("token_embd", "ffn_down_chexps")
 
 
 def _sobol_direction_numbers(dim: int, bits: int = 32) -> list[int]:
@@ -197,6 +197,7 @@ def round1_candidates(
     n_loss: int = ROUND1_LOSS_POINTS,
     n_ranges: int = RANGES_PER_LOSS,
     rank: int = 50,
+    expert_rank: int | None = None,
     row: str = "none",
     cut: str = "svd",
     seed: int = 0,
@@ -209,7 +210,7 @@ def round1_candidates(
         loss = loss_setting_from_unit(u0, u1, u2, row=row)
         pairs = [(range_u[li * n_ranges + ri][0], range_u[li * n_ranges + ri][1]) for ri in range(n_ranges)]
         for fb, lb in block_ranges_for_loss(n_layer, pairs):
-            cands.append({
+            cand = {
                 "method": "ara",
                 "first_block": fb,
                 "last_block": lb,
@@ -217,7 +218,10 @@ def round1_candidates(
                 "row": row,
                 "cut": cut,
                 **loss,
-            })
+            }
+            if expert_rank is not None:
+                cand["expert_rank"] = int(expert_rank)
+            cands.append(cand)
     return cands
 
 
@@ -233,6 +237,7 @@ def refine_candidates(
     *,
     n_loss: int = LATER_LOSS_POINTS,
     n_ranges: int = RANGES_PER_LOSS,
+    expert_rank: int | None = None,
     seed: int = 0,
 ) -> list[dict]:
     """Later rounds: n_loss refined loss settings around best 2 parents x n_ranges block ranges."""
@@ -302,6 +307,9 @@ def refine_candidates(
                 "overcorrect": oc,
                 "k": k_val,
             }
+            er = expert_rank if expert_rank is not None else parent.get("expert_rank")
+            if er is not None:
+                cand["expert_rank"] = int(er)
             ck = candidate_key(cand)
             if ck not in local_seen:
                 local_seen.add(ck)
@@ -315,9 +323,7 @@ def refine_candidates(
 
 
 def candidate_key(c: dict) -> str:
-    row = c.get("row", "none")
-    tail = f"-{row}" if row and row != "none" else ""
-    return f"ara-b{c['first_block']}-{c['last_block']}-r{c['rank']}-ks{c['ratio']:g}-oc{c['overcorrect']:g}-k{c['k']}{tail}"
+    return ara_recipe_name(c)
 
 
 def _chat_mean(p: dict) -> float:
@@ -454,7 +460,7 @@ def _n_layer_of(model_path: str | Path) -> int:
 def _default_sites(model_path: str | Path) -> str:
     kinds = [k for k in writer_kinds_of(model_path) if k not in DEFAULT_SITES_EXCLUDE]
     if not kinds:
-        sys.exit(f"error: no dense residual writer sites found in {model_path}; pass --sites explicitly")
+        sys.exit(f"error: no residual writer sites found in {model_path}; pass --sites explicitly")
     return ",".join(kinds)
 
 
@@ -590,21 +596,31 @@ class AraSearch:
             )
             (self.done / "capture").touch()
 
+    def _capture_has_experts(self) -> bool:
+        from gmlx_capture import SafetensorsMmap
+
+        with SafetensorsMmap(self.sites_path) as st:
+            if json.loads(st.meta.get("expert_sites", "{}")):
+                return True
+            return any(name.endswith(".experts") for name in st.tensors)
+
     def build_round(self, d: Path, cands: list[dict], cap_sha: str) -> list[tuple[dict, Path]]:
         """fit each unique loss setting once over wide_block_range, then assemble block-range GGUFs."""
         by_loss: dict[tuple, list[dict]] = {}
         for c in cands:
-            lk = (c["ratio"], c["overcorrect"], c["k"], c["rank"], c["row"], c["cut"])
+            er = int(c["expert_rank"]) if c.get("expert_rank") is not None else self.a.expert_rank
+            lk = (c["ratio"], c["overcorrect"], c["k"], c["rank"], er, c["row"], c["cut"])
             by_loss.setdefault(lk, []).append(c)
 
         built: list[tuple[dict, Path]] = []
         base_repo = (self.a.hf_repo or "").partition(":")[0]
-        for (ratio, oc, k_val, rank, row, cut), group in by_loss.items():
+        for (ratio, oc, k_val, rank, er, row, cut), group in by_loss.items():
             # warm cache across widest block range ONCE per loss setting
             fit_capture(
                 self.sites_path, first_block=self.wide_first, last_block=self.wide_last,
-                rank=rank, rank_map=self.rank_map, ratio=ratio, overcorrect=oc, k=k_val,
-                row=row, w_row=self.a.w_row, cut=cut, max_iter=self.a.max_iter, max_eval=self.a.max_eval,
+                rank=rank, expert_rank=er, rank_map=self.rank_map, ratio=ratio,
+                overcorrect=oc, k=k_val, row=row, w_row=self.a.w_row, cut=cut,
+                max_iter=self.a.max_iter, max_eval=self.a.max_eval,
                 model_path=self.a.model if row != "none" else None,
                 cache_dir=self.fit_cache, capture_sha=cap_sha, verbose=self.a.verbose,
             )
@@ -613,8 +629,9 @@ class AraSearch:
                 try:
                     fit_and_write(
                         self.sites_path, out_gguf, first_block=c["first_block"], last_block=c["last_block"],
-                        rank=rank, rank_map=self.rank_map, ratio=ratio, overcorrect=oc, k=k_val,
-                        row=row, w_row=self.a.w_row, cut=cut, max_iter=self.a.max_iter, max_eval=self.a.max_eval,
+                        rank=rank, expert_rank=er, rank_map=self.rank_map, ratio=ratio,
+                        overcorrect=oc, k=k_val, row=row, w_row=self.a.w_row, cut=cut,
+                        max_iter=self.a.max_iter, max_eval=self.a.max_eval,
                         model_path=self.a.model if row != "none" else None, base_repo=base_repo,
                         cache_dir=self.fit_cache, capture_sha=cap_sha, verbose=False,
                     )
@@ -901,6 +918,7 @@ class AraSearch:
         (self.out / "backend").write_text("gmlx\n")
         self.prepare()
         cap_sha = sha256(self.sites_path)
+        active_er = self.a.expert_rank if self._capture_has_experts() else None
         state_path = self.out / "state.json"
         st = (json.loads(state_path.read_text()) if state_path.exists()
               else {"round": 0, "best": None, "seen": [], "unchanged": 0, "parents": []})
@@ -912,12 +930,13 @@ class AraSearch:
             if rnd == 1:
                 cands = round1_candidates(
                     self.n_layer, n_loss=self.a.round1_loss, n_ranges=self.a.ranges_per_loss,
-                    rank=self.a.rank, row=self.a.row, cut=self.a.cut, seed=self.a.seed,
+                    rank=self.a.rank, expert_rank=active_er, row=self.a.row, cut=self.a.cut, seed=self.a.seed,
                 )
             else:
                 cands = refine_candidates(
                     st["parents"], self.n_layer, rnd, set(st["seen"]),
-                    n_loss=self.a.later_loss, n_ranges=self.a.ranges_per_loss, seed=self.a.seed,
+                    n_loss=self.a.later_loss, n_ranges=self.a.ranges_per_loss,
+                    expert_rank=active_er, seed=self.a.seed,
                 )
             if not cands:
                 print(f"== round {rnd}: no new candidates to try; stopping", flush=True)
@@ -1001,7 +1020,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     add_model_args(p)
     p.add_argument("--out", help="output directory (default out/<model>--ara--gmlx)")
     p.add_argument("--capture", help="reuse an existing `gmlx capture --sites` safetensors file")
-    p.add_argument("--sites", default="", help="comma-separated site kinds to capture (default: dense writers)")
+    p.add_argument("--sites", default="",
+                   help="comma-separated site kinds to capture (default: residual writers including routed experts)")
     p.add_argument("--positions", type=int, default=1, help="final prompt tokens averaged per prompt")
     p.add_argument("--f32", action="store_true", help="store site captures in float32 instead of float16")
     p.add_argument("--train-data", help="directory with pre-filtered training sets")
@@ -1010,8 +1030,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--system", default="", help="system prompt for capture and evaluation")
 
     g = p.add_argument_group("fit")
-    g.add_argument("--rank", type=int, default=50, help="default LoRA rank per module (default 50)")
-    g.add_argument("--rank-map", default="", help="per-kind ranks, e.g. ffn_down=10,ssm_out=50,attn_output=50")
+    g.add_argument("--rank", type=int, default=50, help="default LoRA rank per dense module (default 50)")
+    g.add_argument("--expert-rank", type=int, default=DEFAULT_EXPERT_RANK,
+                   help=f"default LoRA rank per routed expert stack (default {DEFAULT_EXPERT_RANK})")
+    g.add_argument("--rank-map", default="", help="per-kind ranks, e.g. ffn_down=10,ffn_down_exps=8,ssm_out=50")
     g.add_argument("--row", choices=ROW_MODES, default="none", help="row norm handling (default none)")
     g.add_argument("--w-row", type=float, default=1.0, help="row norm penalty weight (default 1.0)")
     g.add_argument("--cut", choices=CUT_MODES, default="svd", help="low-rank cut method (default svd)")
@@ -1067,6 +1089,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.set_defaults(backend="gmlx")
 
     a = p.parse_args(argv)
+    if a.rank < 1:
+        p.error("--rank must be >= 1")
+    if a.expert_rank < 1:
+        p.error("--expert-rank must be >= 1")
+    if a.max_strength <= 0.0:
+        p.error("--max-strength must be > 0")
     a.backend = "gmlx"
     a.gmlx_cache_explicit = "--gmlx-cache" in argv or "--no-gmlx-cache" in argv
     a = resolve_model(p, a)
@@ -1075,8 +1103,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                  "`hierophant data fetch data --ara` or pass --harmless-val FILE")
     if not Path(a.kld_text).is_file():
         sys.exit(f"error: --kld-text file not found: {a.kld_text}")
-    if a.max_strength <= 0.0:
-        p.error("--max-strength must be > 0")
     if not a.out:
         base = default_out(a)
         a.out = str(base.parent / (base.name.removesuffix("--gmlx") + "--ara--gmlx"))
