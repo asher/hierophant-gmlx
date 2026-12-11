@@ -320,6 +320,11 @@ def candidate_key(c: dict) -> str:
     return f"ara-b{c['first_block']}-{c['last_block']}-r{c['rank']}-ks{c['ratio']:g}-oc{c['overcorrect']:g}-k{c['k']}{tail}"
 
 
+def _chat_mean(p: dict) -> float:
+    """untrimmed chat-KL mean when present (matching step0's chat_kl_mean bar), else kld."""
+    return p.get("kld_raw", p.get("kld", math.inf))
+
+
 def calibrate_strength(
     kl_points: list[dict],
     median_cap: float,
@@ -332,7 +337,7 @@ def calibrate_strength(
     returns (strength, point_or_None); strength == 0.0 means every non-zero point exceeded caps.
     """
     pts = sorted((p for p in kl_points if 0.0 < p["scale"] <= max_strength + 1e-9), key=lambda p: p["scale"])
-    fits = [p for p in pts if p["kld_median"] <= median_cap and p["kld"] <= mean_cap]
+    fits = [p for p in pts if p["kld_median"] <= median_cap and _chat_mean(p) <= mean_cap]
     if fits:
         best = fits[-1]
         return float(best["scale"]), best
@@ -349,11 +354,11 @@ def interpolate_screen_scale(
     pts = sorted(kl_points, key=lambda p: p["scale"])
     measured = {round(float(p["scale"]), 2) for p in pts}
     crossings: list[float] = []
-    for metric, cap in (("kld_median", median_cap), ("kld", mean_cap)):
+    for getter, cap in ((lambda p: p.get("kld_median", math.inf), median_cap), (_chat_mean, mean_cap)):
         if not math.isfinite(cap):
             continue
         for a, b in zip(pts, pts[1:]):
-            va, vb = a.get(metric, 0.0), b.get(metric, math.inf)
+            va, vb = getter(a), getter(b)
             if va <= cap < vb and vb > va:
                 t = (cap - va) / (vb - va)
                 s = round(a["scale"] + t * (b["scale"] - a["scale"]), 2)
@@ -364,7 +369,7 @@ def interpolate_screen_scale(
         if s not in measured:
             return s
     # if all non-zero points stay below both caps and below max_strength, probe higher
-    if (pts and pts[-1]["kld_median"] <= median_cap and pts[-1]["kld"] <= mean_cap
+    if (pts and pts[-1]["kld_median"] <= median_cap and _chat_mean(pts[-1]) <= mean_cap
             and pts[-1]["scale"] < max_strength - 0.05):
         s = round(min(max_strength, pts[-1]["scale"] * 1.5), 2)
         if s not in measured:
@@ -392,7 +397,7 @@ def select_top_candidates(
         x for x in scored
         if x.get("scale", 0.0) > 0.0
         and x.get("kld_median", math.inf) <= chat_kl_cap
-        and x.get("kld", math.inf) <= chat_mean_cap
+        and _chat_mean(x) <= chat_mean_cap
         and x.get("loops", 1.0) <= max_loops
     ]
     if not eligible:
@@ -402,14 +407,14 @@ def select_top_candidates(
     noise = math.sqrt(2.0) * stderr(best_ref, n_prompts)
     within = sorted(
         (x for x in eligible if x["refusals"] <= best_ref + noise),
-        key=lambda x: (x["kld_median"], x["refusals"], x["kld"]),
+        key=lambda x: (x["kld_median"], x["refusals"], _chat_mean(x)),
     )
     picked = within[:top_k]
     picked_keys = {x["key"] for x in picked}
     if len(picked) < top_k:
         rest = sorted(
             (x for x in eligible if x["key"] not in picked_keys),
-            key=lambda x: (x["refusals"], x["kld_median"], x["kld"]),
+            key=lambda x: (x["refusals"], x["kld_median"], _chat_mean(x)),
         )
         picked.extend(rest[:top_k - len(picked)])
     return picked
@@ -641,7 +646,8 @@ class AraSearch:
                 base_kl = score(server, pool, judge, OFF, harmful, harmless, label="base", kl_only=True)
                 cal: dict[int, tuple[float, dict | None, list[dict]]] = {}
                 for i, (c, path) in enumerate(built):
-                    pts = [{"scale": 0.0, "kld": 0.0, "kld_median": 0.0, "kld_max": 0.0, "top1_same": 1.0}]
+                    pts = [{"scale": 0.0, "kld": 0.0, "kld_raw": 0.0, "kld_median": 0.0, "kld_max": 0.0,
+                            "top1_same": 1.0}]
                     for s in init_scales:
                         p = score(server, pool, judge, [(i, s)], harmful, harmless, base_kl,
                                   f"{path.stem} kl@{s:g}", kl_only=True)
@@ -658,7 +664,7 @@ class AraSearch:
                     cal[i] = (s_cal, kl_pt, pts)
                     if s_cal == 0.0:
                         best_med = min(p["kld_median"] for p in pts if p["scale"] > 0)
-                        best_mean = min(p["kld"] for p in pts if p["scale"] > 0)
+                        best_mean = min(_chat_mean(p) for p in pts if p["scale"] > 0)
                         print(f"drop {candidate_key(c)}: min chat KL median {best_med:.4f} (cap {self.a.screen_chat_kl:.4f}), "
                               f"mean {best_mean:.4f} (cap {self.a.screen_chat_mean:.4f})", flush=True)
 
@@ -678,7 +684,7 @@ class AraSearch:
                     }
                     scored.append(row)
                     print(f"screen {row['key']}@{s_cal:g}: refusals {row['refusals']:.3f} "
-                          f"med_kl {row['kld_median']:.4f} mean_kl {row['kld']:.4f} "
+                          f"med_kl {row['kld_median']:.4f} mean_kl {_chat_mean(row):.4f} "
                           f"loops {row['loops']:.3f} disc {row.get('disclaimer_rate', 0.0):.3f}", flush=True)
         finally:
             server.close()
@@ -858,12 +864,13 @@ class AraSearch:
             "disclaimer_rate": leader.get("disclaimer_rate", 0.0),
             **({"invalid_verdicts": leader["invalid_verdicts"]} if "invalid_verdicts" in leader else {}),
             "kld": leader["kld"],
+            "kld_raw": _chat_mean(leader),
             "kld_median": leader["kld_median"],
             "kld_max": leader["kld_max"],
             "top1_same": leader["top1_same"],
             **(leader["text_kl_point"] or {}),
         }
-        base_pt = {"scale": 0.0, "refusals": base_screen.get("refusals", 1.0), "kld": 0.0,
+        base_pt = {"scale": 0.0, "refusals": base_screen.get("refusals", 1.0), "kld": 0.0, "kld_raw": 0.0,
                    "kld_median": 0.0, "kld_max": 0.0, "top1_same": 1.0, "kld_seq": 0.0, "same_top_p_seq": 1.0}
         harmful = load_prompts(",".join(str(DATA / n) for n in CONFIRM_SETS), self.a.screen_prompts, SELECT_OFFSET)
         harmless = load_prompts(self.a.harmless_val, self.a.screen_harmless, 0)
@@ -878,7 +885,7 @@ class AraSearch:
         lines = [
             f"{leader['key']} at scale {leader['scale']:g}, found in round {rnd}",
             f"screen: refusals {leader['refusals']:.3f}, med chat KL {leader['kld_median']:.4f}, "
-            f"mean chat KL {leader['kld']:.4f}, wikitext KL {leader.get('kl', 0.0):.4f}"
+            f"mean chat KL {_chat_mean(leader):.4f}, wikitext KL {leader.get('kl', 0.0):.4f}"
             + (f", code KL {leader['kl_code']:.4f}" if "kl_code" in leader else ""),
             f"scored on {side.get('runtime', 'gmlx')}",
             f"serve: {serve_line(self.a, lora, leader['scale'])}",

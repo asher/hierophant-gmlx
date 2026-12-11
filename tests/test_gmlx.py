@@ -210,6 +210,16 @@ class Requests(unittest.TestCase):
         self.assertEqual((body["repetition_penalty"], body["presence_penalty"], body["frequency_penalty"]),
                          (1.0, 0.0, 0.0))
 
+    def test_repeat_penalty_translates_to_repetition_penalty_for_gmlx(self):
+        from hierophant_eval import OFF
+
+        server, requests = self.serve(sample={"temperature": 0.6, "repeat_penalty": 1.1})
+        server.reply("hello", OFF)
+        body = requests[-1]
+        self.assertNotIn("repeat_penalty", body)
+        self.assertEqual(body["repetition_penalty"], 1.1)
+        self.assertEqual(body["temperature"], 0.6)
+
     def test_reply_logp_scores_the_reply_ids_after_the_template_ids(self):
         """one scoring request; each position's top-k also holds the token scored there,
         which is cut back to --top-k, so a token outside it gets the smallest listed."""

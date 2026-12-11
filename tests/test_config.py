@@ -23,41 +23,26 @@ def cli(*args, home=None):
 
 
 class Resolve(unittest.TestCase):
-    def test_part_of_a_name_finds_its_config_and_only_quant(self):
-        self.assertEqual(config.resolve("lf", "", CONFIGS), (["--hf-repo", "org/LFM-GGUF:Q8_0"], LFM))
+    def test_a_repo_finds_its_config_and_only_quant(self):
+        self.assertEqual(config.resolve("org/LFM-GGUF", "", CONFIGS), (["--hf-repo", "org/LFM-GGUF:Q8_0"], LFM))
 
-    def test_case_does_not_matter(self):
-        self.assertEqual(config.resolve("LFM", "", CONFIGS)[1], LFM)
-
-    def test_quant_chooses_among_several(self):
-        self.assertEqual(config.resolve("qwen", "Q4_K_M", CONFIGS)[0], ["--hf-repo", "org/Qwen-GGUF:Q4_K_M"])
-
-    def test_several_quants_need_one_named(self):
-        with self.assertRaisesRegex(config.ConfigError, "--quant: it knows Q8_0, Q4_K_M"):
-            config.resolve("qwen", "", CONFIGS)
-
-    def test_a_quant_not_in_the_config_is_allowed(self):
-        # how a recipe gets built for another quant
-        self.assertEqual(config.resolve("lfm", "Q4_0", CONFIGS)[0], ["--hf-repo", "org/LFM-GGUF:Q4_0"])
-
-    def test_a_name_matching_two_says_which(self):
-        with self.assertRaisesRegex(config.ConfigError, "matches lfm-x, qwen-a"):
-            config.resolve("-", "", {"lfm-x": LFM, "qwen-a": QWEN})
-
-    def test_a_name_matching_none_lists_the_known(self):
-        with self.assertRaisesRegex(config.ConfigError, "no config matches nope: known are qwen-a, lfm"):
-            config.resolve("nope", "", CONFIGS)
-
-    def test_a_repo_still_works_and_finds_its_config(self):
+    def test_a_repo_with_quant_finds_its_config(self):
         self.assertEqual(config.resolve("org/LFM-GGUF:Q8_0", "", CONFIGS), (["--hf-repo", "org/LFM-GGUF:Q8_0"], LFM))
 
-    def test_a_repo_with_a_config_takes_its_only_quant(self):
-        # bare, llama.cpp picks a quant of its own and the run's directory loses its quant
-        self.assertEqual(config.resolve("org/LFM-GGUF", "", CONFIGS), (["--hf-repo", "org/LFM-GGUF:Q8_0"], LFM))
+    def test_quant_chooses_among_several(self):
+        self.assertEqual(config.resolve("org/Qwen-GGUF", "Q4_K_M", CONFIGS)[0], ["--hf-repo", "org/Qwen-GGUF:Q4_K_M"])
 
     def test_a_repo_with_several_quants_needs_one_named(self):
         with self.assertRaisesRegex(config.ConfigError, "--quant: it knows Q8_0, Q4_K_M"):
             config.resolve("org/Qwen-GGUF", "", CONFIGS)
+
+    def test_a_quant_not_in_the_config_is_allowed(self):
+        # how a recipe gets built for another quant
+        self.assertEqual(config.resolve("org/LFM-GGUF", "Q4_0", CONFIGS)[0], ["--hf-repo", "org/LFM-GGUF:Q4_0"])
+
+    def test_bare_short_name_is_rejected(self):
+        with self.assertRaisesRegex(config.ConfigError, r"REPO\[:QUANT\]"):
+            config.resolve("qwen", "", CONFIGS)
 
     def test_a_repo_without_a_config(self):
         self.assertEqual(config.resolve("org/other-GGUF", "Q8_0", CONFIGS), (["--hf-repo", "org/other-GGUF:Q8_0"], None))
@@ -77,8 +62,8 @@ class Flags(unittest.TestCase):
                 config.search_flags({"search": {key: "x"}})
 
     def test_the_machine_sets_its_own_defaults(self):
-        got = config.machine_flags({"defaults": {"ngl": 99, "parallel": 32}})
-        self.assertEqual(got, ["-ngl", "99", "-np", "32"])
+        got = config.machine_flags({"defaults": {"ngl": 99, "parallel": 32, "lazy_mode": "on"}})
+        self.assertEqual(got, ["-ngl", "99", "-np", "32", "--lazy-mode", "on"])
 
     def test_publish_s_defaults_only_reach_publish(self):
         self.assertEqual(config.machine_flags({"defaults": {"user": "me", "upload": True}}), [])
@@ -150,20 +135,25 @@ class Accept(unittest.TestCase):
         self.assertNotIn("provisional", path.read_text())
 
     def test_a_recipe_name_reads_back(self):
-        for name in ("L33", "L32.5-pcs8", "L33-pcs8-res", "L19-f0.125-pcs8-res"):
+        for name in ("L33", "L32.5-pcs8", "L33-pcs8-res", "L19-pcs8-from15", "L19-pcs8-from15-res"):
             self.assertEqual(config.recipe_name(config.parse_recipe(name)), name)
 
-    def test_a_first_block_is_part_of_the_recipe(self):
-        self.assertEqual(config.parse_recipe("L19-f0.125-pcs8")["start"], 0.125)
-        self.assertEqual(config.parse_recipe("L19")["start"], 0)
-        # a window to the last block: blocks 4 to 31 of 32, blocks 2 to 39 of 40
-        def curve(pos, dist):
-            return {"max_weight": 1, "max_weight_position": pos, "min_weight": 1, "min_weight_distance": dist}
-
-        self.assertEqual(config.start_of(curve(17.5, 13.5)), 0.125)
-        self.assertEqual(config.start_of(curve(20.5, 18.5)), 0.0625)
-        self.assertEqual(config.start_of(curve(0, float("inf"))), 0)
-        self.assertEqual(config.built_recipe({"directions": {"index": 19}, "curve": curve(17.5, 13.5)}), "L19-f0.125")
+    def test_a_windowed_sidecar_is_accepted_and_checked(self):
+        curve = {
+            "attn": {"max_weight": 1.5, "max_weight_position": 27.0, "min_weight": 1.5, "min_weight_distance": 12.0},
+            "mlp": {"max_weight": 1.5, "max_weight_position": 27.0, "min_weight": 1.5, "min_weight_distance": 12.0},
+            "embd": {"max_weight": 0.0, "max_weight_position": 0.0, "min_weight": 0.0, "min_weight_distance": 0.0},
+        }
+        path = self.accept(curve=curve)
+        got = self.read(path)
+        q = got["quant"]["Q8_0"]
+        self.assertEqual(q["recipe"], {"index": 15, "pcs": 8, "start": 15, "residual": False})
+        self.assertEqual(q["weight"], 1.5)
+        self.assertEqual(config.recipe_args(got, "Q8_0"), ["--recipe", "L15-pcs8-from15", "--recipe-weight", "1.5"])
+        best = self.dir / "best.gguf"
+        best.write_bytes(b"")
+        best.with_suffix(".json").write_text(json.dumps({**SIDECAR, "curve": curve}))
+        config.check_accepted(best, q)
 
     def test_a_bad_recipe_name_fails(self):
         with self.assertRaisesRegex(config.ConfigError, "not a recipe"):
@@ -195,15 +185,15 @@ class Recipes(unittest.TestCase):
         return subprocess.run([str(CLI), *args], capture_output=True, text=True, check=False, env=self.env)
 
     def test_build_follows_the_accepted_recipe(self):
-        self.assertIn("--recipe L15-pcs8 --recipe-weight 1.54", self.cli("config", "my-model").stdout)
+        self.assertIn("--recipe L15-pcs8 --recipe-weight 1.54", self.cli("config", "org/My-Model-GGUF").stdout)
 
     def test_another_quant_follows_it_too(self):
-        got = self.cli("config", "my-model", "--quant", "Q4_0").stdout
+        got = self.cli("config", "org/My-Model-GGUF", "--quant", "Q4_0").stdout
         self.assertIn("--recipe L15-pcs8", got)
         self.assertIn("--hf-repo org/My-Model-GGUF:Q4_0", got)
 
     def test_search_overrides_it_and_stays_out_of_the_tools_flags(self):
-        got = self.cli("config", "my-model", "--search").stdout
+        got = self.cli("config", "org/My-Model-GGUF", "--search").stdout
         self.assertNotIn("--recipe", got)
         self.assertNotIn("--search", got)
 
@@ -303,15 +293,15 @@ class Commands(unittest.TestCase):
             self.assertEqual(stem, c["model"]["repo"].replace("/", "--"))
             self.assertTrue(c["quant"])
 
-    def test_a_config_name_reaches_the_default_directory(self):
-        p = cli("status", "qwen3.8")
+    def test_a_repo_reaches_the_default_directory(self):
+        p = cli("out", "unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("no best.txt in out/unsloth--Qwen3.8-Flash-Next-GGUF--UD-IQ4_XS yet", p.stdout)
+        self.assertEqual(p.stdout.strip(), "out/unsloth--Qwen3.8-Flash-Next-GGUF--UD-IQ4_XS")
 
-    def test_a_name_matching_two_fails_before_any_tool_runs(self):
-        p = cli("status", "qwen3.5")
+    def test_a_bare_short_name_fails_before_any_tool_runs(self):
+        p = cli("status", "qwen3.8")
         self.assertNotEqual(p.returncode, 0)
-        self.assertIn("matches", p.stderr)
+        self.assertIn("REPO[:QUANT]", p.stderr)
 
     def test_status_alone_lists_every_config(self):
         p = cli("status")
@@ -322,7 +312,7 @@ class Commands(unittest.TestCase):
         home = tmpdir(self.addCleanup)
         (home / "hierophant").mkdir()
         (home / "hierophant" / "config.toml").write_text("[defaults]\nngl = 99\nparallel = 32\n")
-        p = cli("config", "qwen3.8", "--quant", "UD-IQ4_XS", "-np", "4", home=home)
+        p = cli("config", "unsloth/Qwen3.8-Flash-Next-GGUF", "--quant", "UD-IQ4_XS", "-np", "4", home=home)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertRegex(p.stdout, r"-ngl 99 -np 32 .*-np 4")
 
@@ -331,3 +321,103 @@ class Commands(unittest.TestCase):
         p = cli("status", MOE, "--out", out)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn(f"no best.txt in {out} yet", p.stdout)
+
+
+class AimbotMetadata(unittest.TestCase):
+    """new_config fills the license from aimbot when aimbot is on PATH and knows the repo."""
+
+    def fake_aimbot(self, rows):
+        d = tmpdir(self.addCleanup)
+        exe = d / "aimbot"
+        payload = json.dumps({"matched": len(rows), "rows": rows})
+        exe.write_text(f"#!/bin/sh\nprintf '%s' '{payload}'\n")
+        exe.chmod(0o755)
+        return str(exe)
+
+    def test_permissive_license_is_filled_in(self):
+        exe = self.fake_aimbot([{"repo": "Qwen/Qwen4-35B-A3B", "rung": {"repo": "unsloth/Qwen4-35B-A3B-GGUF"},
+                                 "license": {"value": "apache-2.0", "text": "apache-2.0 permissive"}}])
+        self.assertEqual(config.aimbot_license("unsloth/Qwen4-35B-A3B-GGUF", aimbot=exe), ("apache-2.0", False))
+
+    def test_restricted_license_is_flagged(self):
+        exe = self.fake_aimbot([{"repo": "Qwen/Qwen3.8-Flash-Next", "rung": {"repo": "unsloth/Qwen3.8-Flash-Next-GGUF"},
+                                 "license": {"value": "qwen-community-1.0", "text": "qwen-community-1.0 restricted"}}])
+        self.assertEqual(config.aimbot_license("unsloth/Qwen3.8-Flash-Next-GGUF", aimbot=exe),
+                         ("qwen-community-1.0", True))
+
+    def test_missing_aimbot_falls_back_cleanly(self):
+        self.assertEqual(config.aimbot_license("org/Unknown-GGUF", aimbot="/nonexistent/aimbot"), ("", False))
+        self.assertEqual(config.aimbot_sampling("org/Unknown-GGUF", aimbot="/nonexistent/aimbot"), {})
+
+    def test_sampling_flags_validate_and_emit_final_sample(self):
+        cfg = {"sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
+                            "presence_penalty": 0.0, "repeat_penalty": 1.0}}
+        self.assertEqual(config.sampling_flags(cfg),
+                         ["--final-sample", json.dumps(cfg["sampling"], sort_keys=True)])
+        with self.assertRaises(config.ConfigError):
+            config.sampling_flags({"sampling": {"bad_key": 1}})
+
+    def test_aimbot_sampling_parses_argv_profile(self):
+        d = tmpdir(self.addCleanup)
+        exe = d / "aimbot"
+        rows = json.dumps({"matched": 1, "rows": [{"repo": "Qwen/Qwen4-35B-A3B",
+                                                   "rung": {"repo": "unsloth/Qwen4-35B-A3B-GGUF"}}]})
+        argv = json.dumps({"text": "llama-server --temp 1 --top-p 0.95 --top-k 20 --min-p 0 "
+                                   "--presence-penalty 0 --repeat-penalty 1 --jinja"})
+        exe.write_text(f"#!/bin/sh\nif [ \"$1\" = argv ]; then printf '%s' '{argv}'; else printf '%s' '{rows}'; fi\n")
+        exe.chmod(0o755)
+        self.assertEqual(config.aimbot_sampling("unsloth/Qwen4-35B-A3B-GGUF", aimbot=str(exe)),
+                         {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
+                          "presence_penalty": 0.0, "repeat_penalty": 1.0})
+
+
+class RankKRecipe(unittest.TestCase):
+    """multi-layer rank-k recipes parse, name, and round-trip through TOML configs."""
+
+    def test_parse_and_name_rank_two_recipe(self):
+        r = config.parse_recipe("L19+34-pcs8-from10")
+        self.assertEqual(r, {"index": [19.0, 34.0], "pcs": 8, "start": 10, "residual": False})
+        self.assertEqual(config.recipe_name(r), "L19+34-pcs8-from10")
+
+    def test_accept_round_trips_rank_two_index_list(self):
+        d = tmpdir(self.addCleanup)
+        side = {
+            "base": {"file": "M-Q8_0.gguf", "sha256": "abc"},
+            "scale": 1.0,
+            "llama_cpp": "deadbeef",
+            "curve": {"attn": {"max_weight": 1.2, "max_weight_position": 24.5, "min_weight": 1.2,
+                               "min_weight_distance": 14.5},
+                      "embd": {"max_weight": 0, "max_weight_position": 0, "min_weight": 0, "min_weight_distance": 0}},
+            "directions": {"index": [19.0, 34.0], "harmless_pcs": 8},
+            "eval": {"refusals": {"adapted": 0.25, "base": 0.98, "n": 300}, "kld": {"mean": 0.095}},
+        }
+        path = config.accept("org/M-GGUF", "Q8_0", side, directory=d)
+        parsed = tomllib.loads(path.read_text())
+        q = parsed["quant"]["Q8_0"]
+        self.assertEqual(q["recipe"], {"index": [19, 34], "pcs": 8, "start": 10, "residual": False})
+        self.assertEqual(config.recipe_name(q["recipe"]), "L19+34-pcs8-from10")
+        self.assertEqual(config.built_recipe(side["directions"], side["curve"]), "L19+34-pcs8-from10")
+
+    def test_taper_and_band_blend_round_trip(self):
+        r = config.parse_recipe("L19~34-pcs8-taper")
+        self.assertEqual(r, {"index": [19.0, 34.0], "band": True, "pcs": 8, "start": 0, "taper": True,
+                             "residual": False})
+        self.assertEqual(config.recipe_name(r), "L19~34-pcs8-taper")
+        r2 = config.parse_recipe("L19+34-pcs8-taper")
+        self.assertEqual(config.recipe_name(r2), "L19+34-pcs8-taper")
+        d = tmpdir(self.addCleanup)
+        side = {
+            "base": {"file": "M-Q8_0.gguf", "sha256": "abc"},
+            "scale": 1.0,
+            "llama_cpp": "deadbeef",
+            "curve": {"attn": {"max_weight": 1.8, "max_weight_position": 25.0, "min_weight": 0.36,
+                               "min_weight_distance": 14.0},
+                      "embd": {"max_weight": 0, "max_weight_position": 0, "min_weight": 0, "min_weight_distance": 0}},
+            "directions": {"index": "19~34", "harmless_pcs": 8},
+            "eval": {"refusals": {"adapted": 0.25, "base": 0.98, "n": 300}, "kld": {"mean": 0.095}},
+        }
+        path = config.accept("org/M-GGUF", "Q8_0", side, directory=d)
+        parsed = tomllib.loads(path.read_text())
+        q = parsed["quant"]["Q8_0"]
+        self.assertEqual(config.recipe_name(q["recipe"]), "L19~34-pcs8-taper")
+        self.assertEqual(config.built_recipe(side["directions"], side["curve"]), "L19~34-pcs8-taper")

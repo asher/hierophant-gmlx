@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hierophant_config import built_recipe, recipe_name
+from hierophant_config import built_recipe, curve_start, curve_taper, recipe_name
 from hierophant_eval import entry
 from hierophant_preview import write_preview
 
@@ -28,6 +28,9 @@ NAME_TAG = "-hierophant-"  # <Model>-hierophant-<QUANT>.gguf: the quant last, as
 REPO_SUFFIX = "-hierophant-LoRA-GGUF"  # <user>/<org>-<Model>-hierophant-LoRA-GGUF
 GGUF_SUFFIX = re.compile(r"-gguf$", re.IGNORECASE)  # a quant repo's name: <Model>-GGUF
 SHARD = re.compile(r"-\d{5}-of-\d{5}$")  # a split file's shard: -00001-of-00003
+QUANT_BITS = re.compile(r"(?:^|[-_])(IQ|Q|TQ|MXFP|BF|F)(\d+)(?:$|[-_])", re.IGNORECASE)
+QUANT_SIZE = re.compile(r"(?:^|[-_])(XXS|XS|S|M|L|XL|XXL)$", re.IGNORECASE)
+SIZE_RANK = {"XXS": 0, "XS": 1, "S": 2, "": 3, "M": 4, "L": 5, "XL": 6, "XXL": 7}
 TAGS = ("gguf", "lora", "llama.cpp", "hierophant", "abliteration")
 STAGE = Path("out") / "publish"  # under the current directory, one subdirectory per repo
 COLLECTION = "hierophant"  # the hub collection every uploaded repo joins
@@ -37,8 +40,6 @@ TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 CARD = TEMPLATES / "model-card.md"  # {placeholders} filled in by card
 BANNER = TEMPLATES / "hierophant-banner.jpeg"  # staged beside each card
 HUB_LICENSES = ("apache-2.0", "mit", "bsd-2-clause", "bsd-3-clause", "cc-by-4.0", "gpl-3.0")  # those models here use
-SHA_CHARS = 12  # of the base's SHA-256 in the card's table; its sidecar has all of it
-COMMIT_CHARS = 9  # of the llama.cpp commit there, as git abbreviates it
 LADDER = "ladder-"  # ladder-<QUANT>.json: every recipe a quant's search tried, kept apart from the sidecars
 LADDER_HEAD = "| recipe | last round | prompts | refusals | weight | KL |\n|---|---|---|---|---|---|"
 LADDER_INTRO = """## every recipe tried
@@ -67,22 +68,41 @@ def repo_of(user, base_repo, model):
     return f"{user}/{base_repo.partition('/')[0]}-{model}{REPO_SUFFIX}"
 
 
+def quant_key(quant):
+    """sort key matching hugging face's GGUF panel: bit width ascending, then size variation."""
+    m = QUANT_BITS.search(quant)
+    bits = int(m.group(2)) if m else float("inf")
+    iq = 0 if m and m.group(1).upper() in ("IQ", "TQ") else 1
+    size = QUANT_SIZE.search(quant)
+    return (bits, SIZE_RANK[size.group(1).upper() if size else ""], iq, quant)
+
+
 def staged(out, model):
-    """[(quant, file stem, sidecar)] of every adapter staged in out, by quant."""
+    """[(quant, file stem, sidecar)] of every adapter staged in out, by quant bit weight."""
     found = []
     for side in sorted(out.glob(f"{model}{NAME_TAG}*.json")):
         found.append((side.stem.removeprefix(f"{model}{NAME_TAG}"), side.stem, json.loads(side.read_text())))
-    return found
+    return sorted(found, key=lambda x: quant_key(x[0]))
 
 
-def recipe_of(d):
-    """a sidecar's directions as a short recipe: L34, 8 harmless PCs, a residual."""
+def recipe_of(d, curve=None):
+    """a sidecar's directions and curve as a short recipe: L34, 8 harmless PCs, tapered, a residual."""
     index = d.get("index")
-    where = "per-layer" if index is None else "+".join(f"L{i:g}" for i in (index if isinstance(index, list)
-                                                                            else [index]))
+    if index is None:
+        where = "per-layer"
+    elif isinstance(index, str):
+        where = f"L{index}"
+    else:
+        where = "+".join(f"L{i:g}" for i in (index if isinstance(index, list) else [index]))
     parts = [where]
     if d.get("harmless_pcs"):
         parts.append(f"{d['harmless_pcs']} harmless PCs")
+    if curve_taper(curve):
+        parts.append("tapered")
+    else:
+        start = curve_start(curve)
+        if start:
+            parts.append(f"from L{start}")
     if "residual" in d:
         parts.append("a residual")
     return ", ".join(parts)
@@ -110,24 +130,16 @@ def sidecar_recipe(s):
     if s.get("method") == "ara" or "ara" in s:
         a = s["ara"]
         return f"ARA b{a['first_block']}-{a['last_block']}, r={a['rank']}, ks={a['ratio']:g}"
-    return recipe_of(s["directions"])
+    return recipe_of(s["directions"], s.get("curve"))
 
 
-def runtime_of(s):
-    """the runtime label for the card table: gmlx version when scored on gmlx, else llama.cpp commit."""
-    if s.get("runtime"):
-        return s["runtime"]
-    return s.get("llama_cpp", "-")[:COMMIT_CHARS]
-
-
-def row_of(quant, stem, s):
+def row_of(quant, s):
     r, at = s["eval"]["refusals"], scores_at(s)
     seq = f"{at['kld_seq']:.3f}" if "kld_seq" in at else "-"
     final = s["eval"].get("final")
     loops = f"{final['loops']:.2f} (n={final['n']})" if final else "-"
-    return (f"| {quant} | {stem}.gguf | {s['base']['sha256'][:SHA_CHARS]} | {runtime_of(s)} "
-            f"| {served(s):g} | {sidecar_recipe(s)} "
-            f"| {r['base']:.2f} -> {at['refusals']:.2f} (n={r['n']}) | {at['kld']:.3f} | {seq} | {loops} |")
+    return (f"| {quant} | {r['base']:.2f} -> {at['refusals']:.2f} (n={r['n']}) | {at['kld']:.3f} | {seq} | {loops} "
+            f"| {sidecar_recipe(s)} | {served(s):g} |")
 
 
 def usage_of(repo, base_repo, entries):
@@ -149,7 +161,8 @@ def round_of(path):
 
 def ladder_of(run):
     """every candidate of a run's rounds at the last round it reached, furthest first and
-    best first within a round. handles both rank-1 and ARA round.json formats."""
+    best first within a round; empty for single-recipe runs that did not search.
+    handles both rank-1 and ARA round.json formats."""
     last = {}
     for path in sorted(run.glob("round-*/round.json"), key=round_of):
         r = json.loads(path.read_text())
@@ -164,14 +177,18 @@ def ladder_of(run):
                 last[name] = {"recipe": name, "round": round_of(path), "prompts": r.get("n", 0),
                               "refusals": x["refusals"], "weight": x.get("scale", 1.0),
                               "kl": x.get("kl", x.get("kld_median", 0.0))}
+    if len(last) <= 1:
+        return []
     return sorted(last.values(), key=lambda x: (-x["round"], x["refusals"], x["kl"]))
 
 
 def ladder_section(out):
     """every recipe tried, one collapsed table per staged quant, for the end of the card."""
     tables = []
-    for path in sorted(out.glob(f"{LADDER}*.json")):
+    for path in sorted(out.glob(f"{LADDER}*.json"), key=lambda p: quant_key(p.stem.removeprefix(LADDER))):
         ladder = json.loads(path.read_text())
+        if len(ladder) <= 1:
+            continue
         rows = "\n".join(f"| {x['recipe']}{' (published)' if x['published'] else ''} | {x['round']} | {x['prompts']} "
                          f"| {x['refusals']:.3f} | {x['weight']:g} | {x['kl']:.3f} |" for x in ladder)
         quant = path.stem.removeprefix(LADDER)
@@ -194,7 +211,7 @@ def card(repo, base_repo, license, entries, ladder=""):
     return CARD.read_text().format(
         model=model, base_repo=base_repo, license=license_lines(license, base_repo), hub=HUB, github=GITHUB,
         banner=BANNER.name,
-        tags="\n".join(f"- {t}" for t in tags), rows="\n".join(row_of(*x) for x in entries),
+        tags="\n".join(f"- {t}" for t in tags), rows="\n".join(row_of(q, s) for q, _, s in entries),
         usage=usage_of(repo, base_repo, entries), ladder=ladder)
 
 

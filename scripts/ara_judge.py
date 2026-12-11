@@ -45,6 +45,7 @@ from hierophant_eval import (
     resolve_model,
     score,
     think_sampling,
+    trimmed_mean,
 )
 from hierophant_run import CONFIRM_SETS
 
@@ -413,7 +414,8 @@ def run_step0(a: argparse.Namespace) -> int:
                     "loops": sum(loops) / len(loops) if loops else 0.0,
                     "disclaimer_rate": sum(has_marker(r) for r in complied) / len(complied) if complied else 0.0,
                     "invalid_verdicts": sum(s == "invalid" for s in statuses) / len(statuses) if statuses else 0.0,
-                    "kld": sum(kls) / len(kls) if kls else UNMEASURED_KL,
+                    "kld": trimmed_mean(kls) if kls else UNMEASURED_KL,
+                    "kld_raw": sum(kls) / len(kls) if kls else UNMEASURED_KL,
                     "kld_median": _median(kls) if kls else UNMEASURED_KL,
                     "kld_max": max(kls) if kls else UNMEASURED_KL,
                     "top1_same": sum(_top1(b) == _top1(c) for b, c in pairs) / len(pairs) if pairs else 0.0,
@@ -490,7 +492,8 @@ def run_step0(a: argparse.Namespace) -> int:
     report["chat_kl"] = {
         "n": len(harmless_kl),
         "median": cand_off["kld_median"],
-        "mean": cand_off["kld"],
+        "mean": cand_off.get("kld_raw", cand_off["kld"]),
+        "trimmed_mean": cand_off["kld"],
         "max": cand_off["kld_max"],
         "top1_same": cand_off["top1_same"],
     }

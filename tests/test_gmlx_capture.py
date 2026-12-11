@@ -350,9 +350,16 @@ class RunCapture(unittest.TestCase):
         d.mkdir(parents=True)
         still.write_text("p\n" * MIN_RESIDUAL)
         seen = []
-        r.sh = lambda step, *cmd: seen.append((step, list(map(str, cmd))))
+
+        def fake_sh(step, *cmd):
+            argv = list(map(str, cmd))
+            seen.append((step, argv))
+            if "-o" in argv:
+                Path(argv[argv.index("-o") + 1]).write_bytes(b"")
+
+        r.sh = fake_sh
         self.assertEqual(r.residual_dirs({"index": 15, "weight": 1.0, "pcs": 0, "residual": True}), d / "dirs.gguf")
-        cmd = self.residual_capture(seen, d / "under.gguf", "1")
+        cmd = self.residual_capture(seen, out / "adapters" / "L15.gguf", "1.0")
         self.assertEqual(cmd[cmd.index("--harmful") + 1], str(still))
 
 

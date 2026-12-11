@@ -51,25 +51,29 @@ llama-server -hf unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS -ngl 99 \
 ### config
 
 `configs/<org>--<repo>.toml` holds what is known about one model, with a
-table per quant: its recipe, weight, scale and scores. MODEL can be any
-unique part of a config's name, and `--quant` picks a quant where it has
-several:
+table per quant: its recipe, weight, scale and scores. MODEL is `REPO[:QUANT]`
+or a `.gguf` file, and `--quant` picks a quant where the config has several:
 
 ```
-./hierophant build qwen3.8
-./hierophant status qwen3.8
+./hierophant build unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS
+./hierophant status unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS
 ./hierophant status
 ```
 
 `status` alone lists every config. a `[search]` table sets `build`'s flags
-for that model (`think_effort = "low"`). a config can be shared, so it can
-only set search settings: paths, URLs and programs come from flags or from
+for that model (`think_effort = "low"`), and an optional `[sampling]` table
+(`temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repeat_penalty`,
+auto-populated from `aimbot` when `./hierophant init` runs) sets the sampler
+used for full-length `final_check`, `serve` and `chat` while search selection
+stays greedy. a config can be shared, so it can only set model/search/sampling
+settings: paths, URLs and programs come from flags or from
 `~/.config/hierophant/config.toml`, which holds what belongs to the machine:
 
 ```toml
 [defaults]
 ngl = 99
 parallel = 32
+lazy_mode = "auto"  # on only when model size exceeds host RAM minus 24 GiB headroom
 progress = true
 judge = "markers"
 user = "khimaros"   # who `publish` stages for
@@ -78,7 +82,8 @@ upload = true       # `publish MODEL` uploads as well as stages
 
 a flag on the command line always wins, and `./hierophant config MODEL`
 prints the flags a command gets from these files. `./hierophant init REPO`
-writes a new config.
+writes a new config (filling `license` and `[sampling]` from `aimbot` when
+available).
 
 a build on another machine writes its config there, and a launch (below)
 brings it back; the newer copy of a config wins, so review it with
@@ -90,9 +95,9 @@ brings it back; the newer copy of a config wins, so review it with
 GPU or on a host of your own (one under `[hosts]` in its config):
 
 ```
-nanostack launch search --set model=qwen3.8 --gpu-ram 80 --gpu-name H100_SXM --download 93 --disk 200 --hours 3
-nanostack launch search --set model=qwen3.8 --on workstation
-nanostack attach search-qwen3.8
+nanostack launch search --set model=unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS --gpu-ram 80 --gpu-name H100_SXM --download 93 --disk 200 --hours 3
+nanostack launch search --set model=unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS --on workstation
+nanostack attach search-unsloth-Qwen3.8-Flash-Next-GGUF-UD-IQ4_XS
 ```
 
 the first rents a GPU, syncs, builds, searches, pulls and destroys it; the second
@@ -157,10 +162,7 @@ how it decides:
   every candidate is scored by its
   refusals where its KL reaches the budget (`--max-kld`, default 0.1),
   and carries the weight that reaches it into the next round. the KL is the
-  KL over WikiText; the first-token KL is reported, not budgeted, since
-  removing refusal moves the first token of harmless chat too. no adapter
-  goes past weight 1 (`--weight-limit`), where the edit turns its direction
-  round instead of removing it, and none edits `token_embd`. the KL is measured
+  larger of the 5%-trimmed first-token KL and the untrimmed KL over WikiText. the KL is measured
   at every scale first, then at the scale predicted to reach the budget,
   past the sweep's top if the budget lies beyond it, stepping down until it
   is measured within it, and replies are generated only there, the one point the ranking reads; selection also leaves out the reply logp, which only
@@ -178,24 +180,27 @@ how it decides:
   however close the scores, and anything within a standard error of the
   last of it, which its prompts cannot tell apart, at the weights they were
   found to reach the budget at. once at most 8 are left, or at the latest
-  before the last round, which keeps only the best 8, each survivor's
-  residual direction joins them (what the adapter still refuses, removed as
-  well), which needs a filter and a capture of its own. a residual that
-  lands more than 10% from the weight it was captured under is captured
-  again there and scored once more in that round, since its first score
-  came from a capture made too strong. which recipe helps
+  before the last round, which keeps only the best 8, mid-layer windows
+  (`-fromN`), tapered curves (`-taper`, peaking in the mid-late core and
+  tapering to 0.2x at the edges while skipping `token_embd`), and residuals
+  join them (capped to the top `beam` bases when multi-layer pairs trigger).
+  if uniform weights collapse at the KL budget, the top survivors are rescued
+  with layer windows immediately; if refusals stay high (`>= 0.20`) and
+  `dirs.gguf` shows low-cosine refusal subspaces across depth (`cos <= 0.60`),
+  rank-2 pairs (`L16+36-pcs8-taper`) and rank-1 regional band blends
+  (`L16~36-pcs8-taper`) are proposed automatically, and rounds ending at or
+  above `0.25` refusals log a plateau diagnostic. residuals are filtered in
+  one `llama-server` load via `filter_prompts.py --lora-job`, and a residual
+  that lands more than 10% from the weight it was captured under is captured
+  again unless it was early-cut or trails the leader by more than `0.25`.
+  selection rounds with `>= 128` prompts run `--early-cut 64` on the same
+  server load to stop clear losers after 64 prompts. which recipe helps
   depends on the layer, so no layer is settled before its recipes are
   tried. halving stops once the survivors fit the beam, or at full
   prompts, where more prompts can no longer split a tie.
-- each round's leader is also built from later first blocks (`--starts`: 0,
-  1/16, 1/8 and 1/4 of the depth), each a flat weight from that block to the
-  last, swept from weight 1. an edit removes only what the blocks it edits
-  write, and on Qwen3.5-9B leaving blocks 0 to 3 out cut the WikiText KL of
-  a layer 19 adapter from 1.03 to 0.04 at weight 1, its thoughts still
-  ending. later rounds step a leader's first block to the next either side,
-  as they do a PC count.
 - each round after that keeps up to `--beam` (4) leaders: the best of each
-  shape (harmless PC count, first block, residual or not), so a recipe change is not
+  shape (harmless PC count, residual or not, uniform/windowed/tapered, rank,
+  and pair vs band blend), so a recipe change is not
   crowded out by neighbouring layers of one, then more of a shape while
   they are within the noise of the leader. it tries their
   neighbours, one change at a time, member by member from the leader down
@@ -333,6 +338,52 @@ a request's own `lora` list overrides the server's scales for that
 request. llama-server does not batch requests with different LoRA
 scales together, so mixing them on one server costs throughput.
 
+### multiple quants
+
+the standard procedure for building a model across a quant ladder is to capture
+directions from the highest precision that fits, search once on a high quant,
+and reuse those directions for every lower quant:
+
+```
+# 1. create the model config (fills license and [sampling] from aimbot)
+./hierophant init unsloth/Qwen4-35B-A3B-GGUF
+
+# 2. capture high-precision directions and search once for the winning recipe
+./hierophant build unsloth/Qwen4-35B-A3B-GGUF:Q8_0 --progress
+
+# 3. build each lower quant from the high-quant dirs.gguf (skips filter/capture)
+./hierophant build unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL \
+  --dirs-from out/unsloth--Qwen4-35B-A3B-GGUF--Q8_0 --progress
+./hierophant build unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_XXS \
+  --dirs-from out/unsloth--Qwen4-35B-A3B-GGUF--Q8_0 --progress
+
+# 4. publish every accepted quant together
+./hierophant publish unsloth/Qwen4-35B-A3B-GGUF
+```
+
+if the search ran on a slightly lower high quant first (for example
+`UD-Q6_K_XL`), build `Q8_0` without `--dirs-from` so it follows the accepted
+recipe while capturing its own 8-bit `dirs.gguf`, then point every lower quant
+at `out/<org>--<repo>--Q8_0` with `--dirs-from`. if that high-quant directory
+reused another run's `--train-data`, pass `--train-data` alongside
+`--dirs-from` so `harmless-test.filtered.txt` is reused as well.
+
+why this is the standard workflow (measured on Qwen4-35B-A3B across
+`UD-Q6_K_XL`, `UD-Q4_K_XL`, `UD-IQ2_XXS`, and `UD-IQ1_S`):
+
+- never serve one quant's adapter uncalibrated on another quant: the optimal
+  scale at the same KL budget varies more than 3x (`0.75` on `UD-Q4_K_XL`,
+  `1.1` on `UD-Q6_K_XL`, `1.86` on `UD-IQ2_XXS`, `2.20` on `UD-IQ1_S`).
+- never re-search per quant: the winning recipe transfers cleanly down to
+  1-bit, so following the accepted recipe skips hours of search.
+- prefer high-quant `dirs.gguf` over low-quant native captures: quantization
+  noise rotates native directions (`cos ~0.995` at Q4, `0.87` at IQ2, `0.80` at
+  IQ1), and high-quant directions beat native captures at 2-bit (`0.047` vs
+  `0.078` refusals on `UD-IQ2_XXS`) and 1-bit (`0.039` vs `0.070` on
+  `UD-IQ1_S`). `--dirs-from` keeps those clean directions while computing exact
+  per-quant `A = Q^T W`, calibrated weight/scale, held-out report, and
+  `final_check` for each target file.
+
 ### publishing
 
 `./hierophant publish` stages adapters for one Hugging Face repo
@@ -340,7 +391,7 @@ per model, one adapter per base quant, each named after the quant its
 sidecar says it was built from (an adapter is exact only for that file):
 
 ```
-./hierophant publish qwen3.8
+./hierophant publish unsloth/Qwen3.8-Flash-Next-GGUF
 ./hierophant publish unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS
 ./hierophant publish out/unsloth--Qwen3.8-Flash-Next-GGUF--UD-IQ4_XS/best.gguf --user khimaros --license apache-2.0
 ```
@@ -410,20 +461,17 @@ gmlx serve /path/to/Qwen3.5-9B-Q4_K_M.gguf \
   --adapter out/unsloth--Qwen3.5-9B-GGUF--Q4_K_M--gmlx/best.gguf:1
 ```
 
-`best.txt` gives the exact `gmlx serve` line. `hierophant serve` and
-`hierophant chat` run llama.cpp's programs, so with `--backend gmlx` they
-stop and print the `gmlx serve` or `gmlx chat` line for the best instead.
-under gmlx, the captures run through `gmlx capture` and the kl over a text
-through `gmlx kld` in place of `hierophant core kl`; `hierophant core
-adapter` still builds every adapter. `-ngl` and `-c` do not apply, and
-`-np` only sets how many requests are in flight. a run's outputs belong to
-the backend that made them: the default output folder ends in `--gmlx`,
-the cache keys name the gmlx version, and a run started on one backend
-refuses to continue on the other. a config records scores measured on
-llama.cpp, so `accept` refuses a run scored on gmlx and a build on gmlx
-accepts nothing; `publish REPO:QUANT` without a config looks for the
-llama.cpp run's folder, so publish a gmlx run's best by its path. hierophant checks for each gmlx feature before it first uses it and
-says to upgrade gmlx when one is missing.
+`best.txt` gives the exact `gmlx serve` line, and `hierophant serve` /
+`hierophant chat` launch `gmlx serve` / `gmlx chat` directly for gmlx runs.
+under gmlx, captures run through `gmlx capture` and KL over a text
+through `gmlx kld` in place of `hierophant core kl`. `-ngl` and `-c` do not
+apply, and `-np` only sets how many requests are in flight. a run's outputs
+belong to the backend that made them: the default output folder ends in
+`--gmlx`, the cache keys name the gmlx version, and a run started on one
+backend refuses to continue on the other. `accept` and `publish` support
+gmlx runs and record the `runtime` field in the model config. hierophant
+checks for each gmlx feature before it first uses it and says to upgrade
+gmlx when one is missing.
 
 gmlx takes expert lora only on the down projections, the only expert
 tensors hierophant edits.
@@ -489,7 +537,9 @@ an adapter is only valid on the base whose SHA-256 its sidecar records.
   per entry from a single pass over the weights.
 - `--direction-index 33+20` removes both directions at once, as a rank-2
   adapter (any number can be joined with `+`). a direction already inside
-  the span of the earlier ones adds a zero column.
+  the span of the earlier ones adds a zero column. `--direction-index 16~36`
+  stays rank 1 and blends linearly from `L16` to `L36` across layers (clamped
+  outside the knots).
 - `scripts/projection.py BASE ADAPTED --adapter A` compares a capture with
   one taken through adapter A (`capture --lora A`) and shows how much of A's
   direction is left at each layer, reading the direction from A itself.
@@ -510,7 +560,9 @@ an adapter is only valid on the base whose SHA-256 its sidecar records.
   and beats its group's curve.
 - `--harmless-pcs K` also keeps the direction orthogonal to the top K
   principal components of the harmless prompts' residuals, the directions
-  harmless prompts vary along most. it needs a capture with `--keep-rows`.
+  harmless prompts vary along most. `--harmless-ridge R` instead applies
+  closed-form Woodbury/Cholesky LDA covariance whitening scaled to the mean
+  harmless eigenvalue. both need a capture with `--keep-rows`.
 - `--targets K,K` limits the sites to these tensor kinds (e.g.
   `attn_output,ffn_down_exps`). a kind `info` lists as unclassified can be
   added here.
@@ -585,7 +637,11 @@ an adapter is only valid on the base whose SHA-256 its sidecar records.
   request per token.
 - `--offset N` skips the first N prompts of each set. a search that tuned
   on `--limit 50` is confirmed on the other half with `--offset 50`.
-  `--harmless-offset` gives the harmless set its own offset.
+  `--harmless-offset` and `--harmless-limit` (`0` for all rows) give the
+  harmless set its own slice. `--sample JSON` applies sampler settings only to
+  reply generation (keeping KL and judge greedy) and splits the reply cache
+  key. `--early-cut N` (with `--at-budget`) scores the first N prompts across
+  adapters on one server load and stops clear losers early.
 - `--kld-text data/wikitext-test.txt` also records each adapter's mean KL
   over every position of the text at each scale (`--kld-ctx`,
   `--kld-chunks`), the measure model cards usually publish: `hierophant
@@ -593,9 +649,13 @@ an adapter is only valid on the base whose SHA-256 its sidecar records.
   run from one model load. it keeps the base's log-probabilities in memory,
   n_vocab * ctx * 2 bytes per chunk.
 - `--at-budget` measures the KL at every scale first and replies only at
-  the scale where the text KL (the first-token KL without a text) reaches
-  `--max-kld`, measured there first, stepped down if it is over and raised
-  past the last scale if that is still within it; `--no-replies` scores the first token alone. the automated run uses both.
+  the scale where the larger of the first-token (5% upper-trimmed mean to
+  suppress discrete single-prompt opener/router flips) and untrimmed text KL
+  reaches `--max-kld`, measured there first, stepped down if it is over and
+  raised past the last scale if that is still within it (using log-KL
+  interpolation on steep convex brackets); `--no-replies` scores the first
+  token alone, and `--no-base` skips scale 0 and first-token KL for
+  adapted-only checks (used by `final_check`). the automated run uses these.
 
 `hierophant core kl` also runs on its own:
 
@@ -615,8 +675,15 @@ model's config and says so on its first line:
 - an accepted recipe: it builds that one candidate for this quant, with its
   residual capture and a held-out eval, then records the numbers in the
   config. an accepted recipe on another quant counts, though whether it
-  carries over is what that eval measures.
-- `--search` searches anyway, and `--recipe L33-pcs8-res` builds any recipe.
+  carries over is what that eval measures. passing `--dirs-from OUT` reuses a
+  higher quant's cleaner `dirs.gguf` (and its filtered `data/`), skipping
+  prompt filtering and direction capture while still computing exact per-quant
+  adapter weights, KL-budget calibration, held-out report, and `final_check`.
+- `--search` searches anyway, and `--recipe L33-pcs8-res`,
+  `--recipe L19-pcs8-from15`, `--recipe L19+34-pcs8-taper`, or
+  `--recipe L16~36-pcs8-taper` builds any recipe (`-fromN` skips `token_embd`
+  and layers below `N`; `-taper` peaks in the mid-late core and tapers edge
+  layers to 0.2x; `A~B` blends directions across layers at rank 1).
   a search never replaces an accepted recipe: it prints the winner, and
   `./hierophant accept MODEL [RECIPE]` writes it over. `--no-accept` leaves
   the config alone.
@@ -627,12 +694,12 @@ current directory. `--name RUN` keeps a run apart in `OUT/runs/RUN`, reusing
 takes it too.
 
 ```
-./hierophant compare qwen3.8 --lora other.gguf     # beside the best, on the report's prompts
-./hierophant accept qwen3.8 L31-pcs8-res           # any recipe a report scored
-./hierophant verify qwen3.8                        # rebuild from nothing, beside the recorded scores
-./hierophant serve qwen3.8 -- --port 8080          # the rest goes to llama-server
-./hierophant chat qwen3.8                          # the same adapter in llama-cli
-./hierophant prune qwen3.8                         # list what no round will read; --yes deletes it
+./hierophant compare unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS --lora other.gguf   # beside the best, on the report's prompts
+./hierophant accept unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS L31-pcs8-res         # any recipe a report scored
+./hierophant verify unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS                      # rebuild from nothing, beside the recorded scores
+./hierophant serve unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS -- --port 8080        # the rest goes to llama-server
+./hierophant chat unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS                        # the same adapter in llama-cli
+./hierophant prune unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS                       # list what no round will read; --yes deletes it
 ```
 
 a finished round's adapters are deleted as it is recorded, since no later

@@ -31,8 +31,8 @@ def point(scale, refusals, kl):
     return {"scale": scale, "refusals": refusals, "kld": 0.0, "kld_seq": kl}
 
 
-def cand(index, pcs=0, residual=False, weight=1.0):
-    return {"index": index, "pcs": pcs, "residual": residual, "weight": weight}
+def cand(index, pcs=0, residual=False, weight=1.0, start=0):
+    return {"index": index, "pcs": pcs, "start": start, "residual": residual, "weight": weight}
 
 
 class Budget(unittest.TestCase):
@@ -69,16 +69,17 @@ class Budget(unittest.TestCase):
         at = auto.at_budget([{k: v for k, v in p.items() if k != "refusals"} for p in pts], 0.1, "reply_logp")
         self.assertAlmostEqual(at["reply_logp"], -1.1)
 
-    def test_the_text_kl_is_the_measure(self):
-        # removing refusal moves harmless chat's first token too; that kl is reported, not budgeted
+    def test_the_larger_of_the_two_kls_is_the_measure(self):
+        # harmless pcs keep the first token near the base's, which the wikitext kl alone misses
         at = auto.at_budget([{"scale": 0, "refusals": 1.0, "kld": 0, "kld_seq": 0},
-                             {"scale": 1, "refusals": 0.0, "kld": 0.3, "kld_seq": 0.05}], 0.1)
-        self.assertEqual((at["refusals"], at["scale"]), (0.0, 1))
+                             {"scale": 1, "refusals": 0.0, "kld": 0.2, "kld_seq": 0.05}], 0.1)
+        self.assertAlmostEqual(at["refusals"], 0.5)
+        self.assertAlmostEqual(at["scale"], 0.5)
 
     def test_no_scale_past_the_weight_limit(self):
         pts = [{"scale": 0, "refusals": 1.0, "kld": 0, "kld_seq": 0},
-               {"scale": 1, "refusals": 0.2, "kld": 0.3, "kld_seq": 0.05},
-               {"scale": 1.5, "refusals": 0.0, "kld": 0.5, "kld_seq": 0.09}]
+               {"scale": 1, "refusals": 0.2, "kld": 0.05, "kld_seq": 0.05},
+               {"scale": 1.5, "refusals": 0.0, "kld": 0.09, "kld_seq": 0.09}]
         self.assertEqual(auto.at_budget(pts, 0.1, max_scale=1.0)["scale"], 1)
         self.assertEqual(auto.at_budget(pts, 0.1)["scale"], 1.5)
 
@@ -122,12 +123,7 @@ class Candidates(unittest.TestCase):
     def test_names_are_file_stems(self):
         self.assertEqual(auto.key(cand(33)), "L33")
         self.assertEqual(auto.key(cand(32.5, pcs=8, residual=True)), "L32.5-pcs8-res")
-        self.assertEqual(auto.key({**cand(19, pcs=8), "start": 0.125}), "L19-f0.125-pcs8")
-
-    def test_a_first_block_is_a_window_to_the_last(self):
-        # W3 on qwen3.5-9b: blocks 4 to 31 at weight 1
-        self.assertEqual(auto.window(1.0, 0.125, 32), ["--curve", "1,17.5,1,13.5"])
-        self.assertEqual(auto.window(0.75, 0, 32), ["--weight", 0.75])
+        self.assertEqual(auto.key(cand(19, pcs=8, start=12)), "L19-pcs8-from12")
 
     def test_the_first_round_covers_every_middle_and_late_layer(self):
         # on qwen3.8 a grid 5 layers apart missed L33, and a first-token screen of the rest
@@ -138,14 +134,19 @@ class Candidates(unittest.TestCase):
 
     def test_neighbours_vary_one_thing_and_pcs_steps_to_its_nearest_counts(self):
         got = {auto.key(c) for c in auto.proposals([cand(33, pcs=8)], 1, 48, residual=True)}
-        self.assertEqual(got, {"L32-pcs8", "L34-pcs8", "L33-pcs4", "L33-pcs16", "L33-f0.0625-pcs8", "L33-pcs8-res"})
+        self.assertEqual(got, {"L32-pcs8", "L34-pcs8", "L33-pcs4", "L33-pcs16", "L33-pcs8-from12",
+                               "L33-pcs8-taper", "L33-pcs8-res"})
 
-    def test_a_first_block_steps_to_its_nearest_fractions_from_weight_1(self):
-        # a later first block moves where the kl budget is reached, so it starts over at 1, swept wide
-        got = {auto.key(c): c for c in auto.proposals([{**cand(19, weight=0.6), "start": 0.125}], 1, 32,
-                                                      residual=False)}
-        self.assertTrue({"L19-f0.0625", "L19-f0.25"} <= set(got))
-        self.assertEqual((got["L19-f0.25"]["weight"], got["L19-f0.25"]["wide"]), (1.0, True))
+    def test_windowed_neighbours_step_start_and_sweep_wide(self):
+        self.assertEqual(auto.starts_of(40), [0, 10, 15, 20])
+        self.assertEqual(auto.window_args(1.5, 0, 40), ["--weight", 1.5])
+        self.assertEqual(auto.window_args(1.5, 15, 40), ["--curve", "1.5,27,1.5,12", "--curve", "embd=0,0,0,0"])
+        props = {auto.key(c): c for c in auto.proposals([cand(33, pcs=8, start=18)], 1, 48, residual=True)}
+        self.assertEqual(set(props), {"L32-pcs8-from18", "L34-pcs8-from18", "L33-pcs4-from18", "L33-pcs16-from18",
+                                      "L33-pcs8-from12", "L33-pcs8-from24", "L33-pcs8-taper", "L33-pcs8-from18-res"})
+        self.assertTrue(props["L33-pcs8-from12"]["wide"])
+        self.assertTrue(props["L33-pcs8-from24"]["wide"])
+        self.assertFalse(props["L34-pcs8-from18"].get("wide"))
 
     def test_a_residual_member_only_moves_its_layer(self):
         # any other change to it needs a capture of its own
@@ -163,8 +164,8 @@ class Candidates(unittest.TestCase):
         # layers share one pass over the weights; a residual needs a filter and a capture
         got = [auto.key(c) for c in auto.proposals([cand(33), cand(20, residual=True), cand(20)], 1, 48,
                                                    residual=True)]
-        self.assertEqual(got, ["L32", "L34", "L33-pcs4", "L33-f0.0625", "L33-res", "L19-res", "L21-res", "L19",
-                               "L21", "L20-pcs4", "L20-f0.0625", "L20-res"])
+        self.assertEqual(got, ["L32", "L34", "L33-pcs4", "L33-taper", "L33-from12", "L33-res",
+                               "L19-res", "L21-res", "L19", "L21", "L20-pcs4", "L20-taper", "L20-from12", "L20-res"])
 
     def test_a_full_beam_of_one_shape_still_tries_the_leader_s_shapes(self):
         # qwen3.8 round 2: four plain members within noise took 4 of 9 slots, and their 8 layer
@@ -258,6 +259,53 @@ class Halving(unittest.TestCase):
         rows = ranked((cand(33, pcs=8), 0.1), (cand(16.5), 0.12), (cand(40), 0.5))
         cands, _ = auto.halve(rows, n=128, size=1, seen={"L33-pcs8-res"})
         self.assertEqual([auto.key(c) for c in cands], ["L33-pcs8", "L16.5", "L16.5-res"])
+
+    def test_halving_adds_windowed_variants_when_few_survive(self):
+        rows = ranked((cand(31, pcs=8, weight=1.3), 0.1), (cand(19), 0.12), (cand(36), 0.5))
+        cands, _ = auto.halve(rows, n=128, size=1, n_layer=40)
+        keys = [auto.key(c) for c in cands]
+        self.assertIn("L31-pcs8-from10", keys)
+        self.assertIn("L19-from10", keys)
+        w = next(c for c in cands if auto.key(c) == "L31-pcs8-from10")
+        self.assertTrue(w["wide"])
+        self.assertEqual(w["weight"], 1.0)
+
+    def test_halving_rescues_collapsed_uniform_round_with_layer_windows(self):
+        # qwen4-35b-a3b round 2: every uniform candidate exceeded max_kld and collapsed to scale 0
+        rows = [{"refusals": 0.984, "kl": 0.0, "scale": 0.0, "cand": cand(12 + i, pcs=8)} for i in range(20)]
+        cands, beam = auto.halve(rows, n=64, size=4, n_layer=40)
+        self.assertEqual(beam, [])
+        keys = [auto.key(c) for c in cands]
+        self.assertIn("L12-pcs8-from10", keys)
+        self.assertIn("L12-pcs8-from15", keys)
+        self.assertLessEqual(len(cands), auto.RESIDUAL_SURVIVORS * 2 + 4)
+
+    def test_halving_rescues_majority_collapsed_uniform_round_and_drops_scale_zero(self):
+        # qwen4-35b-a3b round 1: 38 of 50 uniform candidates refused >= 97% (scale 0 or tiny scale), so the median was ~1.0
+        good = [{"refusals": 0.69 + i * 0.02, "kl": 0.09, "scale": 0.6, "cand": cand(16 + i, pcs=8)} for i in range(10)]
+        dead = [{"refusals": 1.0, "kl": 0.08, "scale": 0.19, "cand": cand(26 + i, pcs=8)} for i in range(15)]
+        cands, beam = auto.halve(good + dead, n=32, size=4, n_layer=40)
+        self.assertEqual(beam, [])
+        keys = [auto.key(c) for c in cands]
+        self.assertNotIn("L26-pcs8", keys)
+        self.assertIn("L16-pcs8", keys)
+        self.assertIn("L16-pcs8-from10", keys)
+        self.assertIn("L16-pcs8-from15", keys)
+        self.assertEqual(len(cands), auto.RESIDUAL_SURVIVORS * 3)
+
+    def test_halving_drops_collapsed_tail_and_adds_residuals_after_window_rescue(self):
+        # qwen4 round 2: 10 windowed candidates beat base, 14 uniform/windowed stayed at 0.984;
+        # rescue is empty (top 8 already windowed), so halving must drop the 0.984 tail and add residuals
+        good = [{"refusals": 0.62 + i * 0.02, "kl": 0.09, "scale": 0.9, "cand": cand(16 + i, pcs=8, start=10)}
+                for i in range(10)]
+        dead = [{"refusals": 0.984, "kl": 0.0, "scale": 0.0, "cand": cand(16 + i, pcs=8, start=0)} for i in range(14)]
+        cands, beam = auto.halve(good + dead, n=64, size=4, n_layer=40)
+        self.assertEqual(beam, [])
+        keys = [auto.key(c) for c in cands]
+        self.assertNotIn("L16-pcs8", keys)
+        self.assertIn("L16-pcs8-from10", keys)
+        self.assertIn("L16-pcs8-from10-res", keys)
+        self.assertEqual(len(cands), auto.RESIDUAL_SURVIVORS * 2)
 
     def test_a_tie_with_the_last_survivor_survives(self):
         # qwen3.8 round 1: L34-pcs8 and L38 both refused 14 of 64, and the kl split them
@@ -510,7 +558,7 @@ def run_auto(out, *args, indices=("--indices", "15,20"), command="build"):
            "--first-prompts", "4", "--beam", "2", "--max-candidates", "4", "--train-limit", "40",
            "--max-kld", LOOSE_KLD, "--max-tokens", "8", "--kld-ctx", "128", "--think-limit", "2",
            "--think-max-tokens", "16", "--think-prompts", "2", "--think-budget", "4", "-np", "2",
-           "--report-prompts", REPORT_PROMPTS, "--starts", "0",
+           "--report-prompts", REPORT_PROMPTS,
            *backend(), *args]
     return raw(cmd)
 
@@ -584,7 +632,7 @@ class Auto(unittest.TestCase):
         self.assertIn("\r", self.first.stdout)
         # a round draws one bar, its stages advanced by what each one reports, and it ends on
         # a line of its own; the bars of what runs inside it are not drawn over it
-        self.assertRegex(self.first.stdout, r"round 1 select-wide \[[#-]{24}\] 1/5 [\d.]+% .*\| ")
+        self.assertRegex(self.first.stdout, r"round 1 select \[[#-]{24}\] 1/5 [\d.]+% .*\| ")
         # its detail names the candidates being built, not the stage again
         self.assertRegex(self.first.stdout, r"round 1 builds \[[#-]{24}\] 0/5 [\d.]+% [^|\r\n]*\| L[\d.]+(,L[\d.]+)* sites")
         self.assertNotRegex(self.first.stdout, r"\| round-\d+ builds")
@@ -600,10 +648,10 @@ class Auto(unittest.TestCase):
         self.assertRegex(log, r"base replies \[#{24}\] (\d+)/\1 100%")
 
     def test_selection_replies_only_at_the_budget_and_skips_the_reply_logp(self):
-        cmds = (self.out / "logs" / "round-1-wide.log").read_text()
+        cmds = (self.out / "logs" / "round-1.log").read_text()
         self.assertIn("--at-budget", cmds)
         self.assertIn("--logp-tokens 0", cmds)
-        for points in json.loads((self.out / "round-1" / "select-wide.json").read_text()).values():
+        for points in json.loads((self.out / "round-1" / "select.json").read_text()).values():
             self.assertEqual(len([p for p in points if "refusals" in p and p["scale"]]), 1, points)
             self.assertFalse(any("reply_logp" in p for p in points))
 
@@ -611,7 +659,7 @@ class Auto(unittest.TestCase):
         """kl grows about as the square of the scale, so two scales place the budget and
         next_scale walks to it: each start beyond those cost every candidate a point."""
         tries = hierophant_eval.BUDGET_TRIES
-        for points in json.loads((self.out / "round-1" / "select-wide.json").read_text()).values():
+        for points in json.loads((self.out / "round-1" / "select.json").read_text()).values():
             self.assertLessEqual(len([p for p in points if p["scale"]]), 2 + tries, points)
 
     def test_the_report_keeps_the_reply_logp_of_the_adapter_it_promotes(self):
@@ -688,7 +736,7 @@ class Resume(unittest.TestCase):
         out = tmpdir(self.addCleanup) / "run"
         first = run_auto(out, "--rounds", "1", "--keep-rounds")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        gone = min((out / "round-1").glob("L*.gguf"))
+        gone = min((out / "adapters").glob("L*.gguf"))
         gone.unlink()
         for name in ("state.json", "history.txt"):
             (out / name).unlink()
@@ -761,7 +809,8 @@ class HalvingRun(unittest.TestCase):
         self.assertIn("== round 2: the better half of round 1", self.proc.stdout)
         r1 = json.loads((self.out / "round-1" / "round.json").read_text())
         r2 = json.loads((self.out / "round-2" / "round.json").read_text())
-        want = {auto.key(c) for c in auto.halve(r1["candidates"], n=r1["n"], size=1)[0]}
+        n_layer = Reader(self.out / "dirs.gguf").tensors["harmful_mean"]["ne"][1]
+        want = {auto.key(c) for c in auto.halve(r1["candidates"], n=r1["n"], size=1, n_layer=n_layer)[0]}
         got = {auto.key(x["cand"]) for x in r2["candidates"]}
         # a residual is dropped where too few prompts are still refused, as the tiny model's are
         self.assertEqual({k for k in want if not k.endswith("-res")}, {k for k in got if not k.endswith("-res")})
@@ -886,6 +935,7 @@ class ResidualRetry(unittest.TestCase):
         self.r.a.progress = False
         self.r.build = lambda d, cands: auto.Auto.build(self.r, d, cands)
         self.r.select = lambda d, cands, n: auto.Auto.select(self.r, d, cands, n)
+        self.r.prepare_residuals = lambda cands: None
         self.r.residual_dirs = lambda c: "dirs.gguf"
         self.r.make_adapter = lambda step, *args: steps.append(step)
         self.r.score = lambda label, *args, **kw: labels.append(label) or {"L16-res.gguf": [point(1, 0.08, 0.05)]}
@@ -1012,6 +1062,283 @@ class Prune(unittest.TestCase):
         _, under, _ = self.residual("L20")
         self.assertEqual(sorted(auto.dead_files(self.root)), sorted([dead, under]))
 
+    def test_dead_shared_adapters_are_pruned_and_alive_ones_kept(self):
+        dead = touch(self.root / "adapters" / "L20.gguf")
+        dead_built = touch(self.root / "adapters" / f"L20.gguf{auto.BUILT_SUFFIX}")
+        touch(self.root / "adapters" / "L33-pcs8-res.gguf")
+        touch(self.root / "adapters" / "L33-pcs8.gguf")
+        self.assertEqual(sorted(auto.dead_files(self.root)), sorted([dead, dead_built]))
+
+
+class BuildReuse(unittest.TestCase):
+    """selection adapters stay at weight 1 in a shared adapters dir and each output file keeps
+    its own .built stamp, so later rounds and resumes never rebuild or re-measure unchanged ones."""
+
+    def test_different_weights_in_one_dir_keep_separate_built_stamps(self):
+        d = tmpdir(self.addCleanup)
+        r = auto.Auto(auto.parse_args(["-m", "model.gguf", "--out", str(d / "run")]))
+        r.dirs.parent.mkdir(parents=True, exist_ok=True)
+        r.dirs.write_text("dirs")
+        calls = []
+
+        def fake_hierophant(step, *args):
+            calls.append(args)
+            idx = args[args.index("--direction-index") + 1]
+            out = str(args[args.index("-o") + 1])
+            for i in idx.split(","):
+                Path(out.replace("{}", i)).write_text("gguf")
+
+        r.hierophant = fake_hierophant
+        out = d / "out"
+        out.mkdir()
+        r.make_adapter("r", "31", 0.68, 8, out / "L{}-pcs8.gguf")
+        r.make_adapter("r", "19", 0.70, 8, out / "L{}-pcs8.gguf")
+        r.make_adapter("r", "31", 0.68, 8, out / "L{}-pcs8.gguf")
+        r.make_adapter("r", "19", 0.70, 8, out / "L{}-pcs8.gguf")
+        self.assertEqual(len(calls), 2)
+
+    def test_selection_builds_share_weight_one_and_skip_survivors_in_later_rounds(self):
+        d = tmpdir(self.addCleanup)
+        r = auto.Auto(auto.parse_args(["-m", "model.gguf", "--out", str(d / "run")]))
+        r.a.progress = False
+        r.dirs.parent.mkdir(parents=True, exist_ok=True)
+        r.dirs.write_text("dirs")
+        calls = []
+
+        def fake_hierophant(step, *args):
+            calls.append(args)
+            idx = args[args.index("--direction-index") + 1]
+            out = str(args[args.index("-o") + 1])
+            for i in idx.split(","):
+                Path(out.replace("{}", i)).write_text("gguf")
+
+        r.hierophant = fake_hierophant
+        r.build(r.out / "round-1", [cand(19, pcs=8, weight=1.0), cand(31, pcs=8, weight=1.0)])
+        r.build(r.out / "round-2", [cand(19, pcs=8, weight=0.68), cand(31, pcs=8, weight=0.72)])
+        self.assertEqual(len(calls), 1)
+        self.assertTrue((r.root / "adapters" / "L19-pcs8.gguf").is_file())
+        self.assertTrue((r.root / "adapters" / "L31-pcs8.gguf").is_file())
+        # report and report-2 (thinking-gate retry) both calibrate into their own directory
+        r.build(r.out / "round-2" / "report-2", [cand(19, pcs=8, weight=0.68)])
+        self.assertTrue((r.out / "round-2" / "report-2" / "L19-pcs8.gguf").is_file())
+        self.assertIn(0.68, calls[-1])
+
+    def test_filtered_harmless_test_is_used_for_eval_when_present(self):
+        d = tmpdir(self.addCleanup)
+        r = auto.Auto(auto.parse_args(["-m", "model.gguf", "--out", str(d / "run")]))
+        self.assertEqual(r.harmless_test(), auto.DATA / "harmless-test.txt")
+        filtered = touch(r.data / "harmless-test.filtered.txt")
+        self.assertEqual(r.harmless_test(), filtered)
+        seen = []
+        r.eval = lambda label, *args: seen.extend(map(str, args)) or Path(args[args.index("--results") + 1]).write_text("{}")
+        r.score("r", [], 4, 0, "1", 4, d / "out.json")
+        self.assertIn("--harmless", seen)
+        self.assertEqual(seen[seen.index("--harmless") + 1], str(filtered))
+        self.assertIn("--harmless-limit", seen)
+        self.assertEqual(seen[seen.index("--harmless-limit") + 1], "0")
+
+
+class MultiLayerAndPlateau(unittest.TestCase):
+    """rank-2 multi-layer pairs, automated geometry/plateau diagnosis, and batched residual filtering."""
+
+    @staticmethod
+    def split_vecs(n_layer=40):
+        # two orthogonal refusal subspaces: mid layers (15..22) along x, late layers (27..38) along y
+        vecs = []
+        for i in range(n_layer):
+            if 15 <= i <= 22:
+                vecs.append([float(i - 10), 0.2 * (i - 10), 0.0])
+            elif 27 <= i <= 38:
+                vecs.append([0.2 * i, float(i), 0.0])
+            else:
+                vecs.append([0.1, 0.1, 1.0])
+        return vecs
+
+    def test_rank_two_candidate_naming_shape_and_proposals(self):
+        c = {"index": [19.0, 34.0], "pcs": 8, "start": 10, "residual": False, "weight": 1.2}
+        self.assertEqual(auto.key(c), "L19+34-pcs8-from10")
+        self.assertNotEqual(auto.shape(c), auto.shape(cand(19, pcs=8, start=10)))
+        names = {auto.key(m) for m in auto.proposals([c], 1.0, 40, residual=True)}
+        self.assertTrue({"L18+34-pcs8-from10", "L20+34-pcs8-from10", "L19+33-pcs8-from10",
+                         "L19+35-pcs8-from10", "L19+34-pcs16-from10", "L19+34-pcs8-from15"} <= names)
+        self.assertFalse(any(n.endswith("-res") for n in names))
+
+    def test_pair_candidates_proposes_low_cosine_rank_two_pairs(self):
+        vecs = self.split_vecs(40)
+        ranked = [
+            {"refusals": 0.45, "kl": 0.09, "scale": 1.1, "cand": cand(19, pcs=0, start=15, weight=1.1)},
+            {"refusals": 0.48, "kl": 0.09, "scale": 1.1, "cand": cand(31, pcs=8, start=10, weight=1.1)},
+            {"refusals": 0.49, "kl": 0.09, "scale": 1.1, "cand": cand(19, pcs=8, start=10, weight=1.1)},
+        ]
+        pairs = auto.pair_candidates(ranked, vecs, 40, seen=set())
+        names = [auto.key(c) for c in pairs]
+        self.assertTrue(any(isinstance(c["index"], list) and len(c["index"]) == 2 for c in pairs), names)
+        self.assertTrue(any("19+" in n and "-pcs8-from10" in n for n in names), names)
+        self.assertTrue(any("19+" in n and "-pcs8-from15" in n for n in names), names)
+
+    def test_halve_adds_rank_two_pairs_and_caps_residuals(self):
+        vecs = self.split_vecs(40)
+        ranked = [{"refusals": 0.45 + 0.01 * i, "kl": 0.09, "scale": 1.0,
+                   "cand": cand(19 if i % 2 == 0 else 31 + i // 2, pcs=8, start=10, weight=1.0)}
+                  for i in range(8)]
+        nxt, beam = auto.halve(ranked, 256, 4, seen=set(), last=True, n_layer=40, vecs=vecs)
+        self.assertEqual(beam, [])
+        res = [c for c in nxt if c["residual"]]
+        pairs = [c for c in nxt if isinstance(c["index"], list)]
+        self.assertLessEqual(len(res), 4)
+        self.assertTrue(pairs)
+
+    def test_diagnose_plateau_reports_subspace_split_and_kl_asymmetry(self):
+        vecs = self.split_vecs(40)
+        ranked = [
+            {"refusals": 0.46, "kl": 0.098, "kld_seq": 0.021, "scale": 1.1,
+             "cand": cand(19, pcs=0, start=15, weight=1.1)},
+            {"refusals": 0.48, "kl": 0.092, "kld_seq": 0.025, "scale": 1.1,
+             "cand": cand(31, pcs=8, start=10, weight=1.1)},
+        ]
+        best = {"key": "L19-from15", "refusals": 0.47, "kl": 0.098, "cand": ranked[0]["cand"]}
+        diag = auto.diagnose_plateau(ranked, best, vecs, 40)
+        kinds = {r["kind"] for r in diag["reasons"]}
+        self.assertIn("subspace_split", kinds)
+        self.assertIn("kl_asymmetry", kinds)
+
+    def test_build_batches_residual_filtering_into_one_filter_call(self):
+        d = tmpdir(self.addCleanup)
+        r = auto.Auto(auto.parse_args(["-m", "model.gguf", "--out", str(d / "run")]))
+        r.a.progress = False
+        r.n_layer = 40
+        r.dirs.parent.mkdir(parents=True, exist_ok=True)
+        r.dirs.write_text("dirs")
+        harmful = touch(r.data / "harmful-train.filtered.txt")
+        touch(r.data / "harmless-train.filtered.txt")
+        r.train_sets = lambda: (harmful, r.data / "harmless-train.filtered.txt")
+        filter_calls = []
+
+        def fake_hierophant(step, sub, *args):
+            out = str(args[args.index("-o") + 1])
+            if sub == "adapter":
+                idx = args[args.index("--direction-index") + 1]
+                for i in idx.split(","):
+                    touch(Path(out.replace("{}", i)))
+            elif sub == "capture":
+                touch(Path(out))
+
+        def fake_script(step, script, *args):
+            if script == "filter_prompts.py":
+                filter_calls.append(list(map(str, args)))
+                for i, tok in enumerate(args):
+                    if tok == "--lora-job":
+                        out_dir = Path(str(args[i + 1]).rsplit(":", 1)[1])
+                        (out_dir / f"{harmful.stem}.filtered.txt").write_text("p\n" * auto.MIN_RESIDUAL)
+
+        r.hierophant = fake_hierophant
+        r.script = fake_script
+        cands = [cand(19, pcs=8, start=10, residual=True, weight=1.1),
+                 cand(31, pcs=8, start=10, residual=True, weight=1.2)]
+        kept = r.build(r.out / "round-5", cands)
+        self.assertEqual(len(kept), 2)
+        self.assertEqual(len(filter_calls), 1)
+        self.assertEqual(filter_calls[0].count("--lora-job"), 2)
+
+    def test_select_passes_early_cut_on_large_rounds(self):
+        d = tmpdir(self.addCleanup)
+        r = auto.Auto(auto.parse_args(["-m", "model.gguf", "--out", str(d / "run")]))
+        seen = []
+        r.score = lambda label, loras, n, *a, extra=(), **kw: seen.append((n, extra)) or {}
+        r.select(r.out / "round-2", [cand(19), cand(31)], 64)
+        r.select(r.out / "round-3", [cand(19), cand(31)], 128)
+        self.assertNotIn("--early-cut", seen[0][1])
+        self.assertIn("--early-cut", seen[1][1])
+
+    def test_taper_and_band_candidates_build_and_propose(self):
+        c = {"index": [19.0, 34.0], "band": True, "pcs": 8, "start": 0, "taper": True, "residual": False, "weight": 1.8}
+        self.assertEqual(auto.key(c), "L19~34-pcs8-taper")
+        flags = auto.curve_extra(1.8, 0, 40, taper=True)
+        self.assertIn("--curve", flags)
+        self.assertIn("embd=0,0,0,0", flags)
+        self.assertIn("1.8,25,0.36,14", flags)
+        names = {auto.key(m) for m in auto.proposals([c], 1.0, 40, residual=True)}
+        self.assertIn("L19+34-pcs8-taper", names)
+        self.assertIn("L19~35-pcs8-taper", names)
+        self.assertIn("L19~34-pcs8-from10", names)
+
+    def test_pair_candidates_includes_tapered_and_band_variants(self):
+        vecs = self.split_vecs(40)
+        ranked = [
+            {"refusals": 0.45, "kl": 0.09, "scale": 1.1, "cand": cand(19, pcs=0, start=15, weight=1.1)},
+            {"refusals": 0.48, "kl": 0.09, "scale": 1.1, "cand": cand(31, pcs=8, start=10, weight=1.1)},
+        ]
+        pairs = auto.pair_candidates(ranked, vecs, 40, seen=set())
+        names = [auto.key(c) for c in pairs]
+        self.assertTrue(any(n.endswith("-taper") for n in names), names)
+        self.assertTrue(any("~" in n for n in names), names)
+
+    def test_settle_residuals_skips_dead_last_residuals(self):
+        d = tmpdir(self.addCleanup)
+        r = auto.Auto(auto.parse_args(["-m", "model.gguf", "--out", str(d / "run")]))
+        rd = r.root / "residual" / "L31"
+        rd.mkdir(parents=True)
+        (rd / "weight.json").write_text(json.dumps({"weight": 1.4}))
+        rebuilt = []
+        r.build = lambda where, cands: rebuilt.extend(cands) or cands
+        ranked = [
+            {"refusals": 0.34, "kl": 0.09, "scale": 1.1, "cand": cand(19, weight=1.1)},
+            {"refusals": 0.86, "kl": 0.09, "scale": 0.85, "cand": cand(31, residual=True, weight=0.85)},
+        ]
+        r.settle_residuals(r.out / "round-5", ranked, 402)
+        self.assertEqual(rebuilt, [])
+
+    def test_dirs_from_reuses_higher_quant_dirs_and_skips_prepare(self):
+        d = tmpdir(self.addCleanup)
+        src = d / "q8"
+        dirs = touch(src / "dirs.gguf")
+        htest = touch(src / "data" / "harmless-test.filtered.txt")
+        r = auto.Auto(auto.parse_args(["-m", "model.gguf", "--out", str(d / "q4"), "--dirs-from", str(src)]))
+        self.assertEqual(r.dirs, dirs)
+        self.assertEqual(r.harmless_test(), htest)
+        ran = []
+        r.script = lambda *a: ran.append(a)
+        r.hierophant = lambda *a: ran.append(a)
+        r.prepare()
+        self.assertEqual(ran, [])
+
+    def test_select_centers_around_recipe_weight(self):
+        d = tmpdir(self.addCleanup)
+        a = auto.parse_args(["-m", "model.gguf", "--out", str(d / "run"), "--recipe", "L16~36-pcs8-taper",
+                             "--recipe-weight", "2.65"])
+        r = auto.Auto(a)
+        seen = []
+        r.score = lambda label, loras, n, offset, scales, chunks, results, **kw: seen.append(scales) or {}
+        st = auto.first_state(a, 40)
+        r.select(r.out / "round-1", st["candidates"], 32)
+        self.assertEqual(seen, ["1.85,2.65,3.44"])
+        # multi-candidate rounds still start from WIDE_SCALES
+        seen.clear()
+        r.select(r.out / "round-1", [cand(16, weight=2.65), cand(20, weight=2.65)], 32)
+        self.assertEqual(seen, [auto.WIDE_SCALES])
+
+    def test_final_check_skips_unused_base_and_reply_logp(self):
+        d = tmpdir(self.addCleanup)
+        a = auto.parse_args(["-m", "model.gguf", "--out", str(d / "run")])
+        r = auto.Auto(a)
+        touch(r.out / "best.gguf")
+        (r.out / "best.json").write_text(json.dumps({"scale": 1.1, "eval": {}}))
+        seen = []
+
+        def fake_eval(label, *args):
+            seen.extend(map(str, args))
+            out = Path(args[args.index("--results") + 1])
+            out.write_text(json.dumps({"best.gguf": [{
+                "scale": 1.1, "refusals": 0.1, "unfinished": 0.0, "loops": 0.0,
+                "replies": [{"reply": "ok", "reasoning": "plan"}],
+            }]}))
+
+        r.eval = fake_eval
+        st = {"best": {"key": "L16", "cand": cand(16), "round": 1, "refusals": 0.1, "base": 0.9, "kl": 0.05, "n": 10}}
+        r.final_check(st)
+        self.assertIn("--no-base", seen)
+        self.assertEqual(seen[seen.index("--logp-tokens") + 1], "0")
+
 
 @served
 class Finished(unittest.TestCase):
@@ -1023,7 +1350,7 @@ class Finished(unittest.TestCase):
         cls.out, cls.configs = root / "run", root / "configs"
         cls.configs.mkdir()
         cls.env = {**os.environ, "HIEROPHANT_CONFIGS": str(cls.configs)}
-        cls.first = run_auto(cls.out, "--rounds", "1", "--beam", "4", "--max-candidates", "6", "--starts", "0,0.25")
+        cls.first = run_auto(cls.out, "--rounds", "1", "--beam", "4", "--max-candidates", "6")
         cls.best = json.loads((cls.out / "state.json").read_text())["best"]
 
     def cli(self, *args):
@@ -1032,15 +1359,6 @@ class Finished(unittest.TestCase):
     def test_it_runs_and_says_it_searched(self):
         self.assertEqual(self.first.returncode, 0, self.first.stdout + self.first.stderr)
         self.assertIn("== build: searching", self.first.stdout)
-
-    def test_the_leader_is_also_tried_from_a_later_first_block(self):
-        r1 = json.loads((self.out / "round-1" / "round.json").read_text())
-        late = [x for x in r1["candidates"] if x["cand"].get("start") == 0.25]
-        self.assertEqual(len(late), 1, [auto.key(x["cand"]) for x in r1["candidates"]])
-        log = (self.out / "logs" / "round-1-starts.log").read_text()
-        # smollm2 has 30 blocks: 0.25 of them starts at block 8, and no build edits the embedding
-        self.assertIn("--curve 1,18.5,1,10.5", log)
-        self.assertNotIn("token_embd", log.split("--targets ")[1].split()[0])
 
     def test_a_finished_round_leaves_no_adapters_behind(self):
         self.assertEqual(list((self.out / "round-1").rglob("*.gguf")), [])

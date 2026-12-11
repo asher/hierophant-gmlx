@@ -13,7 +13,6 @@ sys.path.insert(0, str(SCRIPTS))
 from hierophant_config import (
     ConfigError,
     config_of_repo,
-    find_config,
     init,
     load_configs,
     load_machine,
@@ -22,6 +21,7 @@ from hierophant_config import (
     recipe_args,
     resolve,
     run_best,
+    sampling_flags,
     search_flags,
     summary,
 )
@@ -30,8 +30,8 @@ CORE = ROOT / "build" / "bin" / "hierophant-core"
 AUTO, EVAL = "hierophant_auto.py", "hierophant_eval.py"
 USAGE = """usage: hierophant <command> [MODEL] [--quant Q] [options]
 
-MODEL is any unique part of a name in configs/, a .gguf file or REPO[:QUANT];
--m and --hf-repo work as well. --quant is needed where a config has several.
+MODEL is REPO[:QUANT] or a .gguf file; -m and --hf-repo work as well.
+--quant is needed where a config has several quants and REPO omits :QUANT.
 each command's --help lists its options.
 
   init REPO         write configs/<org>--<repo>.toml
@@ -132,9 +132,11 @@ def model_args(args, name):
     tag = base[1].partition(":")[2] if base[:1] == ["--hf-repo"] else ""
     mflags = machine_flags(load_machine())
     if name.startswith("ara "):
-        # keep ARA's default self-comply judge instead of inheriting a rank-1 markers default
+        # keep ARA's default self-comply judge and omit llama.cpp-only lazy_mode
         _, mflags = take_flag(mflags, "--judge")
+        _, mflags = take_flag(mflags, "--lazy-mode")
     return [*mflags, *(search_flags(config) if COMMANDS[name][0] == AUTO else []),
+            *(sampling_flags(config) if COMMANDS[name][0] == AUTO else []),
             *follow_flags(name, config, tag, args), *base, *(x for x in args if x != "--search")]
 
 
@@ -159,8 +161,10 @@ def publish_line(args):
     name, args = take_flag(args, "--name")
     backend, args = take_flag(args, "--backend")
     model, _, tag = args[0].partition(":")
+    if "/" not in model:
+        raise ConfigError(f"MODEL must be a .gguf file or REPO[:QUANT], got {args[0]}")
     configs = load_configs()
-    stem = config_of_repo(model, configs) if "/" in model else find_config(model, configs)
+    stem = config_of_repo(model, configs)
     if stem:
         return [*publish_args(stem, configs[stem], load_machine(), quant or tag, name, backend=backend), *args[1:]]
     if not quant and not tag:

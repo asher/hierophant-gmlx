@@ -248,6 +248,13 @@ class AraSearchUnits(unittest.TestCase):
         # candidate exceeding cap at all non-zero strengths gets dropped (scale 0)
         over = [{"scale": 0.5, "kld_median": 0.02, "kld": 0.1}]
         self.assertEqual(asrc.calibrate_strength(over, 0.006, 0.08, 2.0), (0.0, None))
+        # kld_raw (untrimmed mean) governs the mean cap even when trimmed kld stays under it
+        tail_spike = [{"scale": 0.5, "kld_median": 0.002, "kld": 0.02, "kld_raw": 0.15}]
+        self.assertEqual(asrc.calibrate_strength(tail_spike, 0.006, 0.08, 2.0), (0.0, None))
+        self.assertEqual(asrc.select_top_candidates(
+            [{"key": "t", "scale": 0.5, "refusals": 0.0, "kld_median": 0.002, "kld": 0.02, "kld_raw": 0.15, "loops": 0.0}],
+            32,
+        ), [])
         # select_top_candidates returns [] when no candidate passes caps (never promotes ineligible)
         self.assertEqual(asrc.select_top_candidates(
             [{"key": "x", "scale": 1.0, "refusals": 0.0, "kld_median": 0.1, "kld": 0.5, "loops": 0.0}], 32
@@ -383,8 +390,7 @@ class GmlxFirstClassPolish(unittest.TestCase):
 
         usage = pub.usage_of("u/M-LoRA", "org/M-GGUF", [("Q8_0", "M-hierophant-Q8_0", side)])
         self.assertIn("gmlx serve M-Q8_0.gguf --adapter M-hierophant-Q8_0.gguf:1.35", usage)
-        row = pub.row_of("Q8_0", "M-hierophant-Q8_0", side)
-        self.assertIn("| gmlx 0.5.12 |", row)
+        row = pub.row_of("Q8_0", side)
         self.assertIn("ARA b26-55", row)
 
         # ARA round.json parses cleanly in ladder_of and publish_args finds --ara--gmlx dir
@@ -394,11 +400,15 @@ class GmlxFirstClassPolish(unittest.TestCase):
         (run / "round-1").mkdir(parents=True)
         (run / "round-1" / "round.json").write_text(json.dumps({
             "round": 1, "n": 32, "outcome": "new",
-            "ranked": [{"key": cfg.built_recipe(side), "refusals": 0.12, "scale": 1.35, "kl": 0.0032, "think_n": 20}],
+            "ranked": [
+                {"key": cfg.built_recipe(side), "refusals": 0.12, "scale": 1.35, "kl": 0.0032, "think_n": 20},
+                {"key": "ara-b20-50-r50-ks500-oc0.4-k8", "refusals": 0.20, "scale": 1.0, "kl": 0.004, "think_n": 20},
+            ],
         }))
         ladder = pub.ladder_of(run)
-        self.assertEqual(len(ladder), 1)
+        self.assertEqual(len(ladder), 2)
         self.assertEqual(ladder[0]["recipe"], cfg.built_recipe(side))
+        self.assertEqual(ladder[0]["prompts"], 32)
         (run / "best.gguf").write_bytes(ara_gguf.read_bytes())
         (run / "best.json").write_text(json.dumps(side))
         parsed["model"]["license"] = "mit"

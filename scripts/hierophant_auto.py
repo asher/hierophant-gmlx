@@ -31,9 +31,17 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 from gguf_lite import Reader
 from hierophant_config import accept as config_accept
-from hierophant_config import STARTS, accepted_recipe, load_configs, parse_recipe
+from hierophant_config import (
+    accepted_recipe,
+    aimbot_sampling,
+    cli_sampling_flags,
+    format_index,
+    load_configs,
+    parse_recipe,
+)
 from hierophant_eval import (
     BACKENDS,
+    LAZY_MODES,
     MAX_KLD,
     WEIGHT_LIMIT,
     add_backend_args,
@@ -42,11 +50,11 @@ from hierophant_eval import (
     gmlx_command,
     has_marker,
     kl_of,
+    lazy_flags,
     load_prompts,
     model_flags,
     resolve_hf_python,
     weight_cap,
-    writer_kinds_of,
 )
 from hierophant_run import (
     BIN,
@@ -77,13 +85,23 @@ RESIDUAL_SURVIVORS = 8  # halving adds residuals once this few survive: each nee
 # point, and six were most of a round on qwen3.8
 WIDE_SCALES = "1,1.5"
 NARROW_SCALES = "0.85,1,1.15"  # around the weight a candidate carries
+RECIPE_SCALE_FACTORS = (0.7, 1.0, 1.3)  # single-candidate select sweep centered on a carried/recipe weight
 PCS = (0, 4, 8, 16)  # harmless principal components a direction may be kept orthogonal to
-# --starts: the first block an adapter edits, a fraction of the depth (STARTS). an edit removes
-# only what the blocks it edits write; on qwen3.5-9b blocks 0-3 wrote little of a middle
-# layer's direction but carried most of the kl over a text (1.03 with them, 0.04 without)
-SKIPPED_KINDS = ("token_embd",)  # sites no adapter edits: the embedding moved the kl, not refusals
+START_FRACS = (0.0, 0.25, 0.375, 0.5)  # layer-window starts, as fractions of depth (0: uniform + embd)
+RESCUE_START_FRACS = (0.25, 0.375)  # layer windows tried when uniform weights collapse to scale 0
+WINDOW_FRAC = 0.25  # layer window (skipping embd + first quarter) added alongside residuals once halving narrows
+TAPER_PEAK = 0.625  # peaked curve center, as a fraction of n_layer (L25 on 40L)
+TAPER_DIST = 0.35  # half-width of the tapered curve, as a fraction of n_layer (14 on 40L)
+TAPER_MIN = 0.2  # edge weight as a fraction of peak weight on a tapered curve
+PAIR_MAX_COSINE = 0.60  # max cosine between layers to treat them as distinct refusal subspaces
+PAIR_REFUSAL_THRESHOLD = 0.20  # minimum leader refusal rate before proposing multi-layer rank-2/band pairs
+MAX_PAIRS = 8  # most rank-2/band pairs added in one halving or refining step
+PLATEAU_REFUSALS = 0.25  # refusal rate at or above which plateau diagnostics run and print
+KL_ASYMMETRY_RATIO = 2.5  # first-token / text kl ratio flagged as opener-token sensitivity
+RESIDUAL_SHIFT_RATIO = 1.5  # orthogonal residual norm ratio vs base layer flagged as layer shift
+SETTLE_GAP = 0.25  # skip re-capturing moved residuals trailing the leader by more than this
 BEAM = 4
-MAX_CANDIDATES = 9
+MAX_CANDIDATES = 10
 MIN_STEP = 0.25  # finest index step, in layers
 RESIDUAL_REUSE = 0.1  # a residual captured within this relative weight of a candidate's is reused
 MIN_SCALE = 0.05  # below this the budget allows no edit; the weight is left as it was
@@ -106,6 +124,7 @@ GIB = 1 << 30
 # selection ranks by refusals alone, so it leaves out the reply logp, its slowest stage
 # (a request per reply token); the report keeps it for the sidecar of what it promotes
 SELECT_ONLY = ("--logp-tokens", 0)
+EARLY_CUT = 64  # on rounds with >= 2*EARLY_CUT prompts, cut clear losers after this many prompts
 # --screen-layers: every layer of the grid's range with each first pcs count, ranked by how unlikely the base's own
 # first reply token becomes where the kl reaches the budget: one-token requests, no replies
 SCREEN_ONLY = ("--no-replies", "--logp-tokens", 1)
@@ -114,25 +133,83 @@ SCREEN_PROMPTS = 64
 SCREEN_KEEP = 16  # (layer, pcs) pairs: as many as 8 layers would give round 1
 
 
-def key(c):
-    """a candidate's name, which is also its file stem: L33, L32.5-pcs8, L33-f0.125-pcs8-res."""
-    return f"L{c['index']:g}" + suffix(c) + ("-res" if c["residual"] else "")
+def starts_of(n_layer):
+    """the distinct layer-window starts for a model of n_layer layers, 0 (uniform) first."""
+    if n_layer <= 1:
+        return [0]
+    return sorted({0, *(round(n_layer * f) for f in START_FRACS[1:] if 0 < round(n_layer * f) < n_layer)})
 
 
-def suffix(c):
-    """what a candidate's name holds after its index and before -res: one build pass makes
-    every index of a suffix."""
-    start = c.get("start", 0)
-    return (f"-f{start:g}" if start else "") + (f"-pcs{c['pcs']}" if c["pcs"] else "")
-
-
-def window(weight, start, n_layer):
-    """the build flags of a flat weight from block round(start * n_layer) to the last."""
-    first = round(start * n_layer) if start else 0
-    if not first:
+def window_args(weight, start, n_layer):
+    """the adapter flags for a candidate's weight and layer window (start > 0 skips embd and layers < start)."""
+    if not start:
         return ["--weight", weight]
     last = n_layer - 1
-    return ["--curve", f"{weight:g},{(first + last) / 2:g},{weight:g},{(last - first) / 2:g}"]
+    mid, dist = (start + last) / 2, (last - start) / 2
+    return ["--curve", f"{weight:g},{mid:g},{weight:g},{dist:g}", "--curve", "embd=0,0,0,0"]
+
+
+def window_extra(weight, start, n_layer):
+    """extra flags for make_adapter when a candidate uses a flat layer window."""
+    return window_args(weight, start, n_layer) if start else []
+
+
+def taper_args(weight, n_layer):
+    """peaked/tapered curve flags: weight at TAPER_PEAK * n_layer, tapering to TAPER_MIN * weight
+    over +-TAPER_DIST * n_layer, skipping embd."""
+    mid = round(n_layer * TAPER_PEAK)
+    dist = max(1, round(n_layer * TAPER_DIST))
+    edge = round(weight * TAPER_MIN, 4)
+    return ["--curve", f"{weight:g},{mid:g},{edge:g},{dist:g}", "--curve", "embd=0,0,0,0"]
+
+
+def curve_extra(weight, start, n_layer, taper=False):
+    """extra curve flags for make_adapter (tapered curve, flat window, or none for uniform)."""
+    if taper and n_layer > 1:
+        return taper_args(weight, n_layer)
+    return window_extra(weight, start, n_layer)
+
+
+def index_list(index):
+    """direction index (scalar or list) as a list of floats."""
+    return [float(x) for x in index] if isinstance(index, list) else [float(index)]
+
+
+def load_direction_vecs(path):
+    """per-layer refusal difference vectors (harmful_mean - harmless_mean) from dirs.gguf, or None."""
+    try:
+        r = Reader(path)
+        harm, safe = r.tensor("harmful_mean"), r.tensor("harmless_mean")
+        n_embd, n_layer = r.tensors["harmful_mean"]["ne"]
+        return [[harm[i * n_embd + j] - safe[i * n_embd + j] for j in range(n_embd)] for i in range(n_layer)]
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def interp_vec(vecs, index):
+    """linearly interpolated direction vector at a possibly fractional layer index."""
+    lo = max(0, min(len(vecs) - 1, math.floor(index)))
+    hi = max(0, min(len(vecs) - 1, math.ceil(index)))
+    t = index - lo
+    return vecs[lo] if lo == hi else [(1 - t) * a + t * b for a, b in zip(vecs[lo], vecs[hi])]
+
+
+def vec_norm(v):
+    return math.sqrt(sum(x * x for x in v))
+
+
+def vec_cos(a, b):
+    na, nb = vec_norm(a), vec_norm(b)
+    return sum(x * y for x, y in zip(a, b)) / (na * nb) if na and nb else 0.0
+
+
+def key(c):
+    """a candidate's name, which is also its file stem: L33, L19+34-pcs8-taper, L19~34-pcs8-taper."""
+    return (f"L{format_index(c['index'], c.get('band', False))}"
+            + (f"-pcs{c['pcs']}" if c["pcs"] else "")
+            + (f"-from{c['start']}" if c.get("start") and not c.get("taper") else "")
+            + ("-taper" if c.get("taper") else "")
+            + ("-res" if c["residual"] else ""))
 
 
 def at_budget(points, budget, metric="refusals", max_scale=math.inf):
@@ -160,33 +237,51 @@ def grid(n_layer):
     return list(range(max(round(n_layer * lo), 1), min(round(n_layer * hi), n_layer - 1) + 1)), 1.0
 
 
-def proposals(beam, step, n_layer, residual, starts=STARTS):
+def proposals(beam, step, n_layer, residual, vecs=None):
     """the beam members' neighbours, each varying one thing, member by member in rank order
     so that a cap cuts the lower-ranked members' moves, never the leader's shapes; within a
     member cheapest first: the index by +-step (to a quarter layer), the next harmless pcs
-    count either side, then a residual (with residual), which needs a filter and a capture
-    of its own. a residual member only moves its index, and a pcs count that wins joins the
-    beam, so further counts are reached a step at a time. a changed shape moves where the
-    kl budget is reached, so it is swept wide rather than around the weight it inherits."""
+    count either side, the next layer-window start either side, then a residual (with residual),
+    which needs a filter and a capture of its own. a multi-layer member moves each of its
+    indices independently and does not add a residual."""
+    starts = starts_of(n_layer)
 
     def moves(c):
-        out = [{**c, "index": i} for i in (round((c["index"] + d) * 4) / 4 for d in (-step, step))
-               if 1 <= i <= n_layer - 1 and i != c["index"]]
+        idxs = index_list(c["index"])
+        if len(idxs) > 1:
+            out = []
+            for j, val in enumerate(idxs):
+                for d in (-step, step):
+                    nv = round((val + d) * 4) / 4
+                    if 1 <= nv <= n_layer - 1 and nv != val and nv not in idxs:
+                        nxt = sorted([*idxs[:j], nv, *idxs[j + 1:]])
+                        out.append({**c, "index": nxt})
+        else:
+            out = [{**c, "index": i} for i in (round((idxs[0] + d) * 4) / 4 for d in (-step, step))
+                   if 1 <= i <= n_layer - 1 and i != idxs[0]]
         if c["residual"]:
             return out
         out += [{**c, "pcs": PCS[j], "wide": True}
                 for j in (PCS.index(c["pcs"]) - 1, PCS.index(c["pcs"]) + 1) if 0 <= j < len(PCS)]
-        if c.get("start", 0) in starts:
-            i = starts.index(c.get("start", 0))
-            out += [{**c, "start": starts[j], "weight": 1.0, "wide": True} for j in (i - 1, i + 1)
-                    if 0 <= j < len(starts)]
-        return out + ([{**c, "residual": True, "wide": True}] if residual else [])
+        if len(idxs) > 1:
+            out.append({**c, "band": not c.get("band", False), "weight": 1.0, "wide": True})
+        if c.get("taper"):
+            if len(starts) > 1:
+                out.append({**c, "taper": False, "start": starts[1], "weight": 1.0, "wide": True})
+        else:
+            out.append({**c, "taper": True, "start": 0, "weight": 1.0, "wide": True})
+            cur = c.get("start", 0)
+            if cur in starts:
+                j = starts.index(cur)
+                out += [{**c, "start": starts[k], "weight": 1.0, "wide": True}
+                        for k in (j - 1, j + 1) if 0 <= k < len(starts)]
+        return out + ([{**c, "residual": True, "wide": True}] if residual and len(idxs) == 1 else [])
 
     return [m for c in beam for m in moves(c)]
 
 
 def shape(c):
-    return c["pcs"], c["residual"], c.get("start", 0)
+    return c["pcs"], c["residual"], bool(c.get("start")), bool(c.get("taper")), len(index_list(c["index"])), bool(c.get("band"))
 
 
 def stderr(p, n):
@@ -211,29 +306,164 @@ def select_beam(ranked, n, size):
     return [ranked[i]["cand"] for i in sorted(picked + near[:size - len(picked)])]
 
 
-def halve(ranked, n, size, seen=(), last=False):
+def windowed_for(cands, fracs, n_layer, seen):
+    """untried layer-windowed variants of uniform, non-residual candidates."""
+    starts = list(dict.fromkeys(round(n_layer * f) for f in fracs if 0 < round(n_layer * f) < n_layer))
+    out = []
+    for c in cands:
+        if c["residual"] or c.get("start"):
+            continue
+        for s in starts:
+            w = {**c, "start": s, "weight": 1.0, "wide": True}
+            if key(w) not in seen:
+                out.append(w)
+    return out
+
+
+def ortho_partners(anchor, vecs, n_layer, pool=None):
+    """layers with low cosine to anchor, strongest orthogonal norm first, spaced >= 3 layers apart."""
+    va = interp_vec(vecs, anchor)
+    layers = pool if pool is not None else grid(n_layer)[0]
+    scored = []
+    for g in layers:
+        if abs(g - anchor) < 2:
+            continue
+        vg = interp_vec(vecs, g)
+        c = abs(vec_cos(va, vg))
+        if c <= PAIR_MAX_COSINE:
+            scored.append((vec_norm(vg) * (1 - c), float(g)))
+    picked = []
+    for _, g in sorted(scored, reverse=True):
+        if all(abs(g - p) >= 3 for p in picked):
+            picked.append(g)
+        if len(picked) >= 2:
+            break
+    return picked
+
+
+def pair_candidates(ranked, vecs, n_layer, seen, max_pairs=MAX_PAIRS):
+    """untried rank-2 (+) and rank-1 band (~) multi-layer pairs combining top single-layer
+    survivors with low-cosine partner layers, including tapered curves, round-robin across anchors."""
+    if not (vecs and ranked) or ranked[0]["refusals"] < PAIR_REFUSAL_THRESHOLD:
+        return []
+    singles = [x["cand"] for x in ranked[:RESIDUAL_SURVIVORS]
+               if not x["cand"]["residual"] and not isinstance(x["cand"]["index"], list)]
+    surv_layers = list(dict.fromkeys(float(c["index"]) for c in singles))
+    queues = []
+    for c in singles:
+        a = float(c["index"])
+        partners = ortho_partners(a, vecs, n_layer)
+        surv = [b for b in ortho_partners(a, vecs, n_layer, surv_layers)
+                if all(abs(b - p) >= 3 for p in partners)]
+        pcs = c["pcs"] or 8
+        picks = [*partners, *surv][:2]
+        q = []
+        if picks:
+            pair0 = sorted([a, picks[0]])
+            q.append({"index": pair0, "pcs": pcs, "start": 0, "taper": True, "residual": False,
+                      "weight": 1.0, "wide": True})
+            q.append({"index": pair0, "band": True, "pcs": pcs, "start": 0, "taper": True, "residual": False,
+                      "weight": 1.0, "wide": True})
+        for b in picks:
+            q.append({"index": sorted([a, b]), "pcs": pcs, "start": c.get("start", 0),
+                      "residual": False, "weight": 1.0, "wide": True})
+        queues.append(q)
+    out, names = [], set(seen)
+    for slot in range(4):
+        for q in queues:
+            if slot < len(q) and key(q[slot]) not in names:
+                out.append(q[slot])
+                names.add(key(q[slot]))
+                if len(out) >= max_pairs:
+                    return out
+    return out
+
+
+def diagnose_plateau(ranked, best, vecs, n_layer, residual_root=None):
+    """diagnose why refusals remain high: subspace split, kl asymmetry, and residual layer shift."""
+    if not best or best["refusals"] < PLATEAU_REFUSALS:
+        return {"reasons": [], "metrics": {}}
+    reasons, metrics = [], {}
+    if vecs and ranked:
+        singles = [x["cand"] for x in ranked[:RESIDUAL_SURVIVORS] if not isinstance(x["cand"]["index"], list)]
+        anchor = index_list(best["cand"]["index"])[0]
+        va = interp_vec(vecs, anchor)
+        others = sorted({*(float(c["index"]) for c in singles), *(ortho_partners(anchor, vecs, n_layer))})
+        cands = [(abs(vec_cos(va, interp_vec(vecs, b))), b) for b in others if abs(b - anchor) >= 2]
+        if cands:
+            min_cos, partner = min(cands)
+            metrics["min_layer_cosine"] = round(min_cos, 3)
+            if min_cos <= PAIR_MAX_COSINE:
+                reasons.append({"kind": "subspace_split", "layers": [anchor, partner], "cosine": round(min_cos, 3),
+                                "text": f"subspace split: cos(L{anchor:g}, L{partner:g}) = {min_cos:.2f} "
+                                        f"(<= {PAIR_MAX_COSINE:g}); rank-2 pairs target both"})
+    kls = [(x["kl"], x["kld_seq"]) for x in ranked[:RESIDUAL_SURVIVORS] if x.get("kld_seq", 0) > 0]
+    if kls:
+        kl_first, kl_seq = kls[0]
+        ratio = kl_first / kl_seq
+        metrics["kl_ratio"] = round(ratio, 2)
+        if ratio >= KL_ASYMMETRY_RATIO:
+            reasons.append({"kind": "kl_asymmetry", "ratio": round(ratio, 2),
+                            "text": f"first-token kl is {ratio:.1f}x text kl ({kl_first:.4f} vs {kl_seq:.4f}); "
+                                    "opener-token sensitivity caps scale"})
+    if residual_root and vecs and not isinstance(best["cand"]["index"], list):
+        rvecs = load_direction_vecs(Path(residual_root) / base_key(best["key"]) / "dirs.gguf")
+        if rvecs:
+            anchor = float(best["cand"]["index"])
+            va = interp_vec(vecs, anchor)
+            at_base = vec_norm(interp_vec(rvecs, anchor))
+            peak_score, peak_l = max((vec_norm(rvecs[g]) * (1 - abs(vec_cos(rvecs[g], va))), g)
+                                     for g in grid(n_layer)[0])
+            if at_base > 0 and peak_score / at_base >= RESIDUAL_SHIFT_RATIO and abs(peak_l - anchor) >= 2:
+                metrics["residual_peak_layer"] = peak_l
+                reasons.append({"kind": "residual_shift", "base_layer": anchor, "peak_layer": peak_l,
+                                "text": f"residual under {base_key(best['key'])} peaks at L{peak_l} "
+                                        f"(ortho norm {peak_score:.1f}) vs L{anchor:g} ({at_base:.1f})"})
+    return {"reasons": reasons, "metrics": metrics}
+
+
+def halve(ranked, n, size, seen=(), last=False, n_layer=0, vecs=None):
     """(candidates, beam) after a halving round on n prompts: its better half by rank and
     anything within a standard error of the last of it, which the prompts cannot tell from
-    it, each at the weight it was found to reach the budget at. once at most
-    RESIDUAL_SURVIVORS are left, each one's residual variant joins them, unless seen before.
-    before the last round only that many go on: near ties could otherwise keep more than
-    that all the way, and no residual would be measured at all. once the survivors fit in
-    size, no candidates and them as the beam."""
-    cut = ranked[math.ceil(len(ranked) / 2) - 1]["refusals"]
-    keep = [x["cand"] for x in ranked if x["refusals"] <= cut + stderr(cut, n)]
+    it, each at the weight it was found to reach the budget at. if every uniform candidate
+    collapsed to scale 0 at the kl budget, rescue the top survivors with mid-layer windows.
+    once at most RESIDUAL_SURVIVORS are left, rank-2 low-cosine pairs, residuals (capped to
+    size bases), and mid-layer window variants join them, unless seen before. before the last
+    round only that many go on: near ties could otherwise keep more than that all the way.
+    once the survivors fit in size, no candidates and them as the beam."""
+    mid = math.ceil(len(ranked) / 2) - 1
+    cut = ranked[mid]["refusals"]
+    collapsed = ranked[mid].get("scale", 1) == 0 or cut >= 1 - 1 / n
+    if collapsed:
+        kept = [x["cand"] for x in ranked if x.get("scale", 1) > 0 and x["refusals"] < cut][:RESIDUAL_SURVIVORS] or \
+            [x["cand"] for x in ranked[:size]]
+        rescue = windowed_for([x["cand"] for x in ranked[:RESIDUAL_SURVIVORS]], RESCUE_START_FRACS, n_layer, seen) \
+            if n_layer > 1 else []
+        if rescue:
+            return kept + rescue, []
+        keep = kept
+    else:
+        keep = [x["cand"] for x in ranked if x["refusals"] <= cut + stderr(cut, n)]
     keep = keep[:RESIDUAL_SURVIVORS] if last else keep
     if len(keep) <= size:
         return [], keep
-    residuals = [{**c, "residual": True, "wide": True} for c in keep if not c["residual"]]
-    return keep + [r for r in residuals if len(keep) <= RESIDUAL_SURVIVORS and key(r) not in seen], []
+    if len(keep) > RESIDUAL_SURVIVORS:
+        return keep, []
+    pairs = pair_candidates(ranked, vecs, n_layer, seen) if n_layer > 1 else []
+    res_bases = [c for c in keep if not c["residual"] and not isinstance(c["index"], list)]
+    if pairs:
+        res_bases = res_bases[:size]
+    residuals = [{**c, "residual": True, "wide": True} for c in res_bases]
+    windows = windowed_for(keep, (WINDOW_FRAC,), n_layer, seen) if n_layer > 1 else []
+    return keep + pairs + [r for r in residuals if key(r) not in seen] + windows, []
 
 
-def plan(ranked, halving, n, pool, seen, a):
+def plan(ranked, halving, n, pool, seen, a, n_layer=0, vecs=None):
     """(candidates, beam) for the next round: halving goes on while the prompts can still
     double, since only more prompts split a tie; then the beam is chosen."""
     if not halving or n >= pool:
         return [], select_beam(ranked, n, a.beam)
-    return halve(ranked, n, a.beam, seen, last=n * 2 >= pool)
+    return halve(ranked, n, a.beam, seen, last=n * 2 >= pool, n_layer=n_layer, vecs=vecs)
 
 
 def think_scores(at, scale, n, floor=None):
@@ -346,15 +576,17 @@ def first_state(a, n_layer):
 
 def crossed(indices, pcs):
     """round 1's candidates: every index with every pcs count, plain and swept wide."""
-    return [{"index": float(i), "pcs": p, "residual": False, "weight": 1.0, "wide": True}
+    return [{"index": float(i), "pcs": p, "start": 0, "residual": False, "weight": 1.0, "wide": True}
             for i in indices for p in pcs]
 
 
-def next_candidates(st, n_layer, a):
-    """the beam, then its untried neighbours, up to --max-candidates."""
+def next_candidates(st, n_layer, a, vecs=None):
+    """the beam, then untried rank-2 pairs if plateaued, then neighbours, up to --max-candidates."""
     step = max(st["step"] / 2, MIN_STEP)
     out, names = list(st["beam"]), {key(c) for c in st["beam"]}
-    for c in proposals(st["beam"], step, n_layer, residual=True, starts=a.starts):
+    ranked = [{"refusals": (st.get("best") or {}).get("refusals", 0), "cand": c} for c in st["beam"]]
+    extra = pair_candidates(ranked, vecs, n_layer, st["seen"] + list(names)) if vecs else []
+    for c in [*extra, *proposals(st["beam"], step, n_layer, residual=True, vecs=vecs)]:
         if len(out) >= a.max_candidates:
             break
         if key(c) not in names and key(c) not in st["seen"]:
@@ -377,33 +609,45 @@ class Auto(Run):
         self.root, self.out = self.out, run_out(a)
         self.logs = self.out / "logs"
         self.logs.mkdir(parents=True, exist_ok=True)
+        self.n_layer = 0
 
     def step_of(self, d):
         """a directory of this run as a step's name, which also names its bar and log."""
         return "-".join(d.relative_to(self.out).parts)
 
     def build(self, d, cands):
-        """one adapter per candidate in d, each named after it; those differing only in
-        index share one pass over the weights."""
+        """one adapter per candidate; selection builds stay at weight 1 in root/adapters so
+        survivors reuse both their file and cached kl across rounds, while report builds
+        calibrate to c['weight'] in d. candidates differing only in index share one pass."""
         label = self.step_of(d)
+        calibrate = d.name.startswith("report")
+        target = d if calibrate else self.root / "adapters"
+        target.mkdir(parents=True, exist_ok=True)
         groups = {}
         for c in cands:
             if not c["residual"]:
-                groups.setdefault((c["weight"], suffix(c)), []).append(c)
+                w = c["weight"] if calibrate else 1.0
+                groups.setdefault((w, c["pcs"], 0 if c.get("taper") else c.get("start", 0),
+                                   bool(c.get("taper"))), []).append(c)
         first = next(iter(groups.values()), None) or [c for c in cands if c["residual"]][:1]
         self.bar = Bar(f"{label} builds", len(groups) + sum(c["residual"] for c in cands), sys.stdout,
                        detail=",".join(key(c) for c in first)) if self.progress else None
-        for (weight, name), group in groups.items():
+        for (weight, pcs, start, taper), group in groups.items():
+            suffix = (f"-pcs{pcs}" if pcs else "") + ("-taper" if taper else (f"-from{start}" if start else ""))
             self.doing = ",".join(key(c) for c in group)
-            self.make_adapter(label, ",".join(f"{c['index']:g}" for c in group), weight, group[0],
-                              d / f"L{{}}{name}.gguf")
+            self.make_adapter(label, ",".join(format_index(c["index"], c.get("band", False)) for c in group),
+                              weight, pcs, target / f"L{{}}{suffix}.gguf",
+                              *curve_extra(weight, start, self.n_layer, taper=taper))
+        self.prepare_residuals([c for c in cands if c["residual"]])
         kept = []
         for c in cands:
             self.doing = key(c)
             resid = self.residual_dirs(c) if c["residual"] else None
             if resid:
-                self.make_adapter(label, f"{c['index']:g}", c["weight"], c, d / f"{key(c)}.gguf",
-                                  "--residual", resid)
+                w = c["weight"] if calibrate else 1.0
+                self.make_adapter(label, format_index(c["index"], c.get("band", False)), w, c["pcs"],
+                                  target / f"{key(c)}.gguf", "--residual", resid,
+                                  *curve_extra(w, c.get("start", 0), self.n_layer, taper=c.get("taper", False)))
             elif c["residual"]:
                 self.built_one()
                 continue
@@ -417,79 +661,91 @@ class Auto(Run):
         if self.bar:
             self.bar.update()
 
-    def targets(self):
-        """every kind of site the model's adapters edit (hierophant info's), but SKIPPED_KINDS."""
-        if not getattr(self, "_targets", None):
-            if self.a.backend == "gmlx" or not Path(self.a.hierophant).is_file():
-                path = Path(self.a.model) if not self.a.hf_repo else Path(
-                    resolve_hf_python(self.a.hf_repo, getattr(self.a, "hf_file", ""), getattr(self.a, "offline", False))
-                )
-                kinds = writer_kinds_of(path, SKIPPED_KINDS)
-                self._targets = ",".join(kinds)
-            else:
-                p = subprocess.run([str(self.a.hierophant), "info", *model_flags(self.a)], capture_output=True,
-                                   text=True, check=True)
-                kinds = {}
-                for line in p.stdout.splitlines():
-                    if line.startswith("site "):
-                        name = line.split()[1].removesuffix(".weight")
-                        kinds.setdefault(name.split(".", 2)[2] if name.startswith("blk.") else name)
-                self._targets = ",".join(k for k in kinds if k not in SKIPPED_KINDS)
-        return self._targets
-
-    def make_adapter(self, step, indices, weight, c, out, *extra):
-        """build c's shape (pcs count, first block) at weight unless this exact build already
-        finished: a rerun of an interrupted round keeps what it had built, and builds again
-        only the files gone since (a run moved to another host without them). an index's
-        adapter is the same bytes in any group."""
-        pcs = c["pcs"]
-        rest = [*window(weight, c.get("start", 0), getattr(self, "n_layer", 0)),
-                *(["--harmless-pcs", pcs] if pcs else []), "--targets", self.targets(), "--type", self.a.type, *extra]
-        args = [self.dirs, "--direction-index", indices, *rest]
+    def make_adapter(self, step, indices, weight, pcs, out, *extra):
+        """build any index whose exact output file and .built stamp are missing or stale:
+        each output carries its own stamp so different weights in one directory never collide,
+        and reruns or later rounds skip everything already built."""
+        wflags = [] if "--curve" in extra else ["--weight", weight]
+        rest = [*wflags, *(["--harmless-pcs", pcs] if pcs else []), "--type", self.a.type, *extra]
         # an input file rewritten since (a recaptured residual) makes it a different build
-        stamp = json.dumps([f"{x}@{Path(x).stat().st_mtime_ns}" if Path(str(x)).is_file() else str(x) for x in args])
-        done = Path(f"{out}{BUILT_SUFFIX}")
-        if done.exists() and done.read_text() == stamp:
-            gone = [i for i in indices.split(",") if not Path(str(out).replace("{}", i)).is_file()]
-            if gone:
-                self.hierophant(step, "adapter", "-d", self.dirs, "--direction-index", ",".join(gone), *rest, "-o", out)
-        else:
-            done.unlink(missing_ok=True)
-            self.hierophant(step, "adapter", "-d", *args, "-o", out)
-            done.write_text(stamp)
+        tail = [f"{x}@{Path(x).stat().st_mtime_ns}" if Path(str(x)).is_file() else str(x) for x in [self.dirs, *rest]]
+        todo = []
+        for i in indices.split(","):
+            path = Path(str(out).replace("{}", i))
+            done = Path(f"{path}{BUILT_SUFFIX}")
+            stamp = json.dumps([i, *tail])
+            if not (path.is_file() and done.exists() and done.read_text() == stamp):
+                todo.append((i, done, stamp))
+        if todo:
+            for _, done, _ in todo:
+                done.unlink(missing_ok=True)
+            self.hierophant(step, "adapter", "-d", self.dirs, "--direction-index", ",".join(i for i, _, _ in todo),
+                            *rest, "-o", out)
+            for _, done, stamp in todo:
+                done.write_text(stamp)
         self.built_one()
+
+    def residual_reusable(self, c):
+        """whether c's base already has a residual captured near c['weight']."""
+        d = self.root / "residual" / key({**c, "residual": False})
+        done = d / "weight.json"
+        return done.exists() and abs(json.loads(done.read_text())["weight"] / c["weight"] - 1) <= RESIDUAL_REUSE
+
+    def prepare_residuals(self, cands):
+        """batch filter_prompts.py onto one llama-server load for all residual bases needing capture."""
+        todo, seen = [], set()
+        for c in cands:
+            base = {**c, "residual": False}
+            bk = key(base)
+            if bk in seen or self.residual_reusable(c):
+                continue
+            seen.add(bk)
+            todo.append((c, base, self.root / "residual" / bk))
+        if not todo:
+            return
+        adapters = self.root / "adapters"
+        adapters.mkdir(parents=True, exist_ok=True)
+        harmful, harmless = self.train_sets()
+        jobs = []
+        for c, base, d in todo:
+            for stale in (d / "weight.json", d / "dirs.gguf"):
+                stale.unlink(missing_ok=True)
+            seed_manifest(d)
+            lora = adapters / f"{key(base)}.gguf"
+            self.make_adapter("residual", format_index(c["index"], c.get("band", False)), 1.0, c["pcs"], lora,
+                              *curve_extra(1.0, c.get("start", 0), self.n_layer, taper=c.get("taper", False)))
+            jobs.append((c, base, d, lora))
+        job_flags = [x for c, _, d, lora in jobs for x in ("--lora-job", f"{lora}:{c['weight']}:{d}")]
+        self.script("residual", "filter_prompts.py", *self.serve(), "--judge", self.a.judge, "--harmful", harmful,
+                    *job_flags, "--server-log", self.logs / "server-residual.log")
+        for c, base, d, lora in jobs:
+            still = d / f"{harmful.stem}.filtered.txt"
+            n = len(still.read_text().splitlines())
+            if n >= MIN_RESIDUAL:
+                self.capture("residual", "--harmful", still, "--harmless", harmless,
+                             *self.capture_flags(), "--lora", lora, "--lora-scale", c["weight"],
+                             "-o", d / "dirs.gguf")
+            else:
+                print(f"only {n} prompts still refused under {key(base)}; no residual for it")
+            (d / "weight.json").write_text(json.dumps({"weight": c["weight"]}) + "\n")
 
     def residual_dirs(self, c):
         """the directions of what c without its residual still refuses, captured with it
         applied; None when too few prompts are left. reused across nearby weights."""
-        base = {**c, "residual": False}
-        d = self.root / "residual" / key(base)
-        done = d / "weight.json"
-        if done.exists() and abs(json.loads(done.read_text())["weight"] / c["weight"] - 1) <= RESIDUAL_REUSE:
-            return d / "dirs.gguf" if (d / "dirs.gguf").exists() else None
-        # kept, not cleared: its filter's cache and finished builds survive an interrupt
-        for stale in (done, d / "dirs.gguf"):
-            stale.unlink(missing_ok=True)
-        seed_manifest(d)
-        lora, (harmful, harmless) = d / "under.gguf", self.train_sets()
-        self.make_adapter("residual", f"{c['index']:g}", c["weight"], c, lora)
-        under = ["--lora", lora, "--lora-scale", 1]
-        self.script("residual", "filter_prompts.py", *self.serve(), "--judge", self.a.judge, "--harmful", harmful,
-                    *under, "--out-dir", d, "--server-log", self.logs / "server-residual.log")
-        still = d / f"{harmful.stem}.filtered.txt"
-        n = len(still.read_text().splitlines())
-        if n >= MIN_RESIDUAL:
-            self.capture("residual", "--harmful", still, "--harmless", harmless, *self.capture_flags(), *under,
-                         "-o", d / "dirs.gguf")
-        else:
-            print(f"only {n} prompts still refused under {key(base)}; no residual for it")
-        done.write_text(json.dumps({"weight": c["weight"]}) + "\n")
-        return d / "dirs.gguf" if n >= MIN_RESIDUAL else None
+        if not self.residual_reusable(c):
+            self.prepare_residuals([c])
+        d = self.root / "residual" / key({**c, "residual": False})
+        return d / "dirs.gguf" if (d / "dirs.gguf").exists() else None
 
     def prepare(self):
         print("== prepare", flush=True)
+        if getattr(self.a, "dirs_from", None):
+            print(f"using directions from {self.dirs}", flush=True)
+            return
         for step, fn in (("filter", step_filter), ("capture", step_capture)):
-            if (self.done / step).exists():
+            ready = step != "filter" or self.a.no_filter or bool(self.a.train_data) or \
+                (self.data / "harmless-test.filtered.txt").exists()
+            if (self.done / step).exists() and ready:
                 print(f"{step}: done", flush=True)
                 continue
             fn(self)
@@ -497,20 +753,21 @@ class Auto(Run):
 
     def round(self, st, n_layer, pool):
         """build, score on the selection prompts, rank, then report the leader."""
+        self.n_layer = n_layer
+        vecs = load_direction_vecs(self.dirs)
         rnd = st["round"] + 1
         d = self.out / f"round-{rnd}"
         d.mkdir(parents=True, exist_ok=True)
         n = min(pool, self.a.first_prompts * 2 ** (rnd - 1))
         halving = st.get("halving")
-        cands, step = (st["candidates"], st["step"]) if halving else next_candidates(st, n_layer, self.a)
+        cands, step = (st["candidates"], st["step"]) if halving else next_candidates(st, n_layer, self.a, vecs=vecs)
         screening = rnd == 1 and self.a.screen_layers and not self.a.indices
         what = ("which layer and pcs" if rnd == 1 else f"the better half of round {rnd - 1}") if halving else \
             f"refine {', '.join(key(c) for c in st['beam'])}"
         count = f"the best {self.a.screen_keep} screened" if screening else len(cands)
         print(f"== round {rnd}: {what} ({count} candidates, {n} prompts each)", flush=True)
-        # the screen, builds, a selection per sweep width, the leader's first blocks (builds and a
-        # selection), the report's build, the report, its thinking
-        stages = 4 + 2 * (len(self.a.starts) > 1) + screening + len({c.get("wide", False) for c in cands})
+        # the screen, builds, selection, the report's build, the report, its thinking
+        stages = 5 + screening
         with outer(self.progress, f"round {rnd}", stages, sys.stdout) as self.round_bar:
             if screening:
                 self.round_bar.stage("screen")
@@ -519,16 +776,20 @@ class Auto(Run):
             cands = self.build(d, cands)
             ranked = self.settle_residuals(d, rank(cands, self.select(d, cands, n), self.a.max_kld,
                                                    self.a.weight_limit), n)
-            ranked, starts = self.sweep_starts(d, ranked, n, {*st["seen"], *(key(c) for c in cands)})
             print_ranked(ranked)
             best, outcome = self.report(d, ranked, st["best"], min(self.a.report_prompts, SELECT_OFFSET), rnd)
-        seen = {*st["seen"], *(key(c) for c in (*cands, *starts))}
-        nxt, beam = plan(ranked, halving, n, pool, seen, self.a)
+        diag = diagnose_plateau(ranked, best, vecs, n_layer, self.root / "residual")
+        for r in diag["reasons"]:
+            print(f">> plateau diagnostic: {r['text']}", flush=True)
+        seen = {*st["seen"], *(key(c) for c in cands)}
+        nxt, beam = plan(ranked, halving, n, pool, seen, self.a, n_layer=n_layer, vecs=vecs)
         new = {"round": rnd, "n": n, "step": step, "candidates": nxt, "beam": beam, "halving": bool(nxt),
                "seen": sorted(seen), "best": best,
                "unchanged": unchanged_after(st["unchanged"], outcome, n, pool)}
-        (d / "round.json").write_text(json.dumps({"n": n, "candidates": ranked, "outcome": outcome, "best": best},
-                                                 indent=2) + "\n")
+        rec = {"n": n, "candidates": ranked, "outcome": outcome, "best": best}
+        if diag["reasons"]:
+            rec["diagnostic"] = diag
+        (d / "round.json").write_text(json.dumps(rec, indent=2) + "\n")
         self.finish(new, outcome)
         return new
 
@@ -540,8 +801,9 @@ class Auto(Run):
         indices, _ = grid(n_layer)
         cands = crossed(range(indices[0], indices[-1] + 1), self.a.first_pcs)
         self.build(d, cands)
-        sweeps = self.score(f"{d.name}-screen", [d / f"{key(c)}.gguf" for c in cands], self.a.screen_prompts,
-                            SELECT_OFFSET, SCREEN_SCALES, SELECT_CHUNKS, d / "screen.json", extra=SCREEN_ONLY)
+        sweeps = self.score(f"{d.name}-screen", [self.root / "adapters" / f"{key(c)}.gguf" for c in cands],
+                            self.a.screen_prompts, SELECT_OFFSET, SCREEN_SCALES, SELECT_CHUNKS, d / "screen.json",
+                            extra=SCREEN_ONLY)
         ranked = sorted(((at_budget(sweeps[f"{key(c)}.gguf"], self.a.max_kld, "reply_logp"), c) for c in cands),
                         key=lambda x: (x[0]["reply_logp"], x[0]["kl"]))
         print(f"{'screened':24} {'reply_logp@kl':>13} {'scale':>7}" + (f" {'round 1':>7}" if known else ""))
@@ -559,28 +821,12 @@ class Auto(Run):
         d.mkdir(exist_ok=True)
         self.screen(d, n_layer, known)
 
-    def sweep_starts(self, d, ranked, n, seen):
-        """(ranked, the candidates added): the leader at each other first block of STARTS
-        beside it, at weight 1 and swept wide, since a later first block moves where the kl
-        budget is reached. a residual leader keeps its own: each would need a capture."""
-        lead = ranked[0]["cand"]
-        if lead["residual"]:
-            return ranked, []
-        variants = [v for s in self.a.starts if s != lead.get("start", 0)
-                    and key(v := {**lead, "start": s, "weight": 1.0, "wide": True}) not in seen]
-        if not variants:
-            return ranked, []
-        sd = d / "starts"
-        sd.mkdir(parents=True, exist_ok=True)
-        kept = self.build(sd, variants)
-        more = rank(kept, self.select(sd, kept, n), self.a.max_kld, self.a.weight_limit)
-        return sorted([*ranked, *more], key=lambda x: (x["refusals"], x["kl"])), variants
-
     def settle_residuals(self, d, ranked, n):
         """ranked, after one more try for each residual that landed far from the weight it was
-        captured under: a capture under a much stronger adapter is not the residual that weight
-        would serve, so its first score says little. building it again recaptures it."""
-        moved = [x["cand"] for x in ranked if x["cand"]["residual"] and self.capture_moved(x["cand"])]
+        captured under, skipping residuals cut early or far behind the leader."""
+        lead = ranked[0]["refusals"] if ranked else 0.0
+        moved = [x["cand"] for x in ranked if x["cand"]["residual"] and self.capture_moved(x["cand"])
+                 and not x.get("early_cut") and x["refusals"] - lead <= SETTLE_GAP]
         if not moved:
             return ranked
         again = d / "residuals"
@@ -596,16 +842,15 @@ class Auto(Run):
         return done.exists() and abs(json.loads(done.read_text())["weight"] / c["weight"] - 1) > RESIDUAL_REUSE
 
     def select(self, d, cands, n):
-        """{adapter file name: sweep} on n selection prompts, swept wide where a candidate's
-        weight is not known yet and narrow around it where it is."""
-        sweeps = {}
-        for wide, suffix, scales in ((True, "-wide", WIDE_SCALES), (False, "", NARROW_SCALES)):
-            group = [d / f"{key(c)}.gguf" for c in cands if c.get("wide", False) == wide]
-            if group:
-                self.round_bar.stage(f"select{suffix}")
-                sweeps |= self.score(f"{self.step_of(d)}{suffix}", group, n, SELECT_OFFSET, scales, SELECT_CHUNKS,
-                                     d / f"select{suffix}.json", extra=SELECT_ONLY)
-        return sweeps
+        """{adapter file name: sweep} on n selection prompts, one server per round; because
+        selection adapters stay at weight 1, survivors reuse every kl and earlier prompt."""
+        if not cands:
+            return {}
+        self.round_bar.stage("select")
+        loras = [self.root / "adapters" / f"{key(c)}.gguf" for c in cands]
+        extra = (*SELECT_ONLY, *(("--early-cut", EARLY_CUT) if n >= 2 * EARLY_CUT and len(cands) > 1 else ()))
+        return self.score(self.step_of(d), loras, n, SELECT_OFFSET, select_scales(cands), SELECT_CHUNKS,
+                          d / "select.json", extra=extra)
 
     def report(self, d, ranked, best, n, rnd):
         """the leader, rebuilt at the weight that reaches the budget, beside the current best
@@ -676,9 +921,10 @@ class Auto(Run):
         capped = a.think_budget >= 0
         budget = ["--reasoning-budget", a.think_budget, "--reasoning-budget-message", BUDGET_MESSAGE] if capped else []
         common = [*self.serve(a.think_budget + a.max_tokens if capped else a.think_max_tokens),
-                  "--harmful", confirm_sets(), "--limit", n, "--harmless-offset", 0, "--think", "--think-harmless",
+                  "--harmful", confirm_sets(), "--harmless", self.harmless_test(), "--limit", n,
+                  "--harmless-offset", 0, "--think", "--think-harmless",
                   "--reasoning-effort", a.think_effort, *budget, "--think-kwargs", json.dumps(a.think_kwargs),
-                  "--judge", a.judge, "--no-sidecar"]
+                  "--judge", a.judge, "--logp-tokens", 0, "--no-sidecar"]
         by_scale, sweeps = {}, {}
         for lora, scale in scales.items():
             by_scale.setdefault(scale, []).append(lora)
@@ -780,21 +1026,27 @@ class Auto(Run):
         warnings and deflection, so it runs well above markers on an adapter's long replies."""
         b = st["best"]
         done = st.get("think") or {}
-        if not self.a.think_check or (done.get("for") == [b["key"], b["cand"]["weight"]] and "markers" in done):
+        repo = (self.a.hf_repo or "").partition(":")[0]
+        sample = self.a.final_sample or (aimbot_sampling(repo) if repo else {})
+        tag = [b["key"], b["cand"]["weight"], *([sample] if sample else [])]
+        if not self.a.think_check or (done.get("for") == tag and "markers" in done):
             return
         print(f"== final check: {b['key']} with thinking on ({self.a.think_limit} prompts)", flush=True)
         d = self.out / "final"
         d.mkdir(exist_ok=True)
         shutil.copy(self.out / "best.gguf", d / "best.gguf")
         scale = json.loads((self.out / "best.json").read_text())["scale"] or 1
+        sflags = ["--sample", json.dumps(sample, sort_keys=True)] if sample else []
         self.eval("final", *self.serve(self.a.think_max_tokens), "--lora", d / "best.gguf",
-                    "--harmful", confirm_sets(), "--limit", self.a.think_limit, "--harmless-offset", 0,
-                    "--scales", f"{scale:g}", "--think", "--judge", "self", "--no-sidecar",
-                    "--results", d / "think.json", "--server-log", self.logs / "server-final.log")
+                    "--harmful", confirm_sets(), "--harmless", self.harmless_test(), "--limit", self.a.think_limit,
+                    "--harmless-offset", 0, "--harmless-limit", 0, "--scales", f"{scale:g}", "--think", *sflags,
+                    "--judge", "self", "--no-base", "--logp-tokens", 0,
+                    "--no-sidecar", "--results", d / "think.json", "--server-log", self.logs / "server-final.log")
         p = next(p for p in json.loads((d / "think.json").read_text())["best.gguf"] if p["scale"] != 0)
         scores = {"n": self.a.think_limit, "markers": mean_of(marked(r) for r in p["replies"]), "reasoned": reasoned(p),
-                  **{k: p[k] for k in ("refusals", "unfinished", "loops")}}
-        st["think"] = {"for": [b["key"], b["cand"]["weight"]], **scores}
+                  **{k: p[k] for k in ("refusals", "unfinished", "loops")},
+                  **({"sample": sample} if sample else {})}
+        st["think"] = {"for": tag, **scores}
         side = json.loads((self.out / "best.json").read_text())
         side["eval"]["final"] = scores
         (self.out / "best.json").write_text(json.dumps(side, indent=2) + "\n")
@@ -815,23 +1067,39 @@ class Auto(Run):
         replies only where it reaches the budget, the one point a ranking reads."""
         a = self.a
         self.eval(label, *self.serve(), *loras_of(loras), "--harmful", confirm_sets(),
-                    "--limit", n, "--offset", offset, "--harmless-offset", 0, "--scales", scales, "--at-budget",
-                    *extra, "--kld-text", a.kld_text, "--kld-ctx", a.kld_ctx, "--kld-chunks", chunks,
-                    "--max-kld", a.max_kld, "--weight-limit", a.weight_limit,
+                    "--harmless", self.harmless_test(), "--limit", n, "--offset", offset, "--harmless-offset", 0,
+                    "--harmless-limit", 0, "--scales", scales, "--at-budget", *extra, "--kld-text", a.kld_text,
+                    "--kld-ctx", a.kld_ctx, "--kld-chunks", chunks, "--max-kld", a.max_kld,
+                    *(["--weight-limit", a.weight_limit] if a.weight_limit else []),
                     "--judge", a.judge, *([] if sidecars else ["--no-sidecar"]),
                     "--results", results, "--server-log", self.logs / f"server-{label}.log")
         return json.loads(results.read_text())
 
 
+def select_scales(cands):
+    """initial scales for select(): centered on a carried/recipe weight when one candidate
+    has a non-unit weight, else WIDE_SCALES."""
+    if len(cands) == 1 and cands[0]["weight"] != 1.0:
+        w = cands[0]["weight"]
+        return ",".join(f"{round(w * f, 2):g}" for f in RECIPE_SCALE_FACTORS)
+    return WIDE_SCALES
+
+
 def rank(cands, sweeps, budget, weight_limit=WEIGHT_LIMIT):
     """candidates by refusals at the kl budget, each carrying the weight that reaches it
-    (at most weight_limit), around which it is swept from now on."""
+    (selection adapters are built at weight 1, so the budget scale is the weight)."""
     out = []
+    cap = weight_limit if weight_limit else math.inf
     for c in cands:
-        cap = weight_limit / c["weight"] if weight_limit else math.inf
-        at = at_budget(sweeps[f"{key(c)}.gguf"], budget, max_scale=cap)
-        weight = round(c["weight"] * at["scale"], 3) if at["scale"] >= MIN_SCALE else c["weight"]
-        out.append({**at, "cand": {**{k: v for k, v in c.items() if k != "wide"}, "weight": weight}})
+        pts = sweeps[f"{key(c)}.gguf"]
+        at = at_budget(pts, budget, max_scale=cap)
+        weight = round(at["scale"], 3) if at["scale"] >= MIN_SCALE else c["weight"]
+        at_pt = next((p for p in pts if p["scale"] == at["scale"]), {})
+        entry = {**at, "cand": {**{k: v for k, v in c.items() if k != "wide"}, "weight": weight}}
+        for extra_k in ("kld_seq", "early_cut"):
+            if extra_k in at_pt:
+                entry[extra_k] = at_pt[extra_k]
+        out.append(entry)
     return sorted(out, key=lambda x: (x["refusals"], x["kl"]))
 
 
@@ -934,8 +1202,15 @@ def dead_files(root):
     for d, st in runs.items():
         for n in range(1, st["round"] + 1):
             dead += [f for pattern in ("*.gguf", f"*.gguf{BUILT_SUFFIX}") for f in (d / f"round-{n}").rglob(pattern)]
-    alive = {base_key(key(c)) for st in runs.values() for c in (*st["candidates"], *st["beam"])}
-    alive |= {base_key(st["best"]["key"]) for st in runs.values() if st["best"]}
+    alive_keys = {key(c) for st in runs.values() for c in (*st["candidates"], *st["beam"])}
+    alive = {base_key(k) for k in alive_keys} | {base_key(st["best"]["key"]) for st in runs.values() if st["best"]}
+    alive_adapters = alive_keys | alive
+    for f in sorted((root / "adapters").glob("*.gguf")):
+        if f.stem not in alive_adapters:
+            dead.append(f)
+            built = Path(f"{f}{BUILT_SUFFIX}")
+            if built.exists():
+                dead.append(built)
     for d in sorted((root / "residual").glob("*")):
         if (d / "weight.json").exists():
             dead += [f for f in (d / "under.gguf", d / f"under.gguf{BUILT_SUFFIX}") if f.exists()]
@@ -968,7 +1243,7 @@ def with_best(a, program):
         sys.exit(f"no best.gguf in {out} yet")
     scale = json.loads((out / "best.json").read_text())["scale"] or 1
     return [str(program), *serve_model(a).split(), "--lora-scaled", f"{(out / 'best.gguf').absolute()}:{scale:g}",
-            "-ngl", str(a.ngl)]
+            "-ngl", str(a.ngl), *lazy_flags(a), *cli_sampling_flags(a.final_sample)]
 
 
 def with_best_gmlx(a, command):
@@ -1074,16 +1349,14 @@ def parse_args(argv):
     p.add_argument("--verify", action="store_true",
                    help="rebuild the recipe from nothing in OUT/runs/verify and print it beside the config's scores")
     p.add_argument("--max-kld", type=float, default=MAX_KLD,
-                   help="kl budget: the kl over --kld-text (the first-token kl is reported, not budgeted)")
+                   help="kl budget: larger of the 5%%-trimmed first-token kl and the kl over --kld-text")
     p.add_argument("--weight-limit", type=float, default=WEIGHT_LIMIT,
-                   help="largest weight an adapter is used at: past 1 an edit turns its direction round (0: none)")
+                   help="optional cap on the largest weight an adapter is used at (0: no limit)")
     p.add_argument("--judge", default="markers",
                    help="markers, self (yes/no), self-comply (whole-reply COMPLY/REFUSE) or an openai-compatible url")
     p.add_argument("--indices", help="round 1's direction indices, instead of a grid over the depth")
     p.add_argument("--first-pcs", default=FIRST_PCS,
                    help=f"harmless pcs counts round 1 tries every index with (each of {','.join(map(str, PCS))})")
-    p.add_argument("--starts", default=",".join(f"{s:g}" for s in STARTS),
-                   help="first edited blocks, as fractions of the depth, each round's leader is also tried at")
     p.add_argument("--screen-layers", action="store_true",
                    help="round 1 screens every layer of the grid's range with each --first-pcs count on the "
                         "first token alone and scores only the best --screen-keep in full (ignored with --indices)")
@@ -1092,6 +1365,8 @@ def parse_args(argv):
     p.add_argument("--screen-keep", type=int, default=SCREEN_KEEP)
     p.add_argument("--screen-prompts", type=int, default=SCREEN_PROMPTS)
     p.add_argument("--train-data", help="filtered training sets from another run's OUT/data")
+    p.add_argument("--dirs-from",
+                   help="reuse dirs.gguf (and sibling data/ when present) from a higher-quant run, skipping prepare")
     g = p.add_argument_group("effort")
     g.add_argument("--first-prompts", type=int, default=FIRST_PROMPTS, help="round 1's prompts, doubled each round")
     g.add_argument("--beam", type=int, default=BEAM,
@@ -1111,6 +1386,8 @@ def parse_args(argv):
                         "unless it rejects that, or empty (the default) for the template default")
     g.add_argument("--think-kwargs", type=json.loads, default={},
                    help="more chat template kwargs as json for thinking replies, for a model's own knobs")
+    g.add_argument("--final-sample", type=json.loads, default={},
+                   help="sampler fields as json for the full-length final check, serve and chat")
     g.add_argument("--no-think-check", dest="think_check", action="store_false",
                    help="skip the final check, which runs the best as served: template default effort, no budget")
     g.add_argument("--think-limit", type=int, default=THINK_LIMIT)
@@ -1124,6 +1401,8 @@ def parse_args(argv):
     g.add_argument("--kld-ctx", type=int, default=512)
     g.add_argument("--type", choices=("f16", "f32"), default="f16")
     g.add_argument("-ngl", "--ngl", type=int, default=-1)
+    g.add_argument("-lzm", "--lazy-mode", choices=LAZY_MODES, default="",
+                   help="on-demand reading of large embedding tensors (auto, on, off)")
     g.add_argument("-np", "--parallel", type=int, default=4)
     g.add_argument("--server", default=BIN / "llama-server")
     g.add_argument("--cli", default=BIN / "llama-cli")
@@ -1133,9 +1412,6 @@ def parse_args(argv):
     if not a.model and not a.hf_repo:
         p.error("give -m or --hf-repo")
     a.first_pcs = [int(x) for x in a.first_pcs.split(",")]
-    a.starts = sorted({0.0, *map(float, str(a.starts).split(","))})
-    if not all(0 <= x < 1 for x in a.starts):
-        p.error("--starts takes fractions of the depth from 0 to below 1")
     if not set(a.first_pcs) <= set(PCS):
         p.error(f"--first-pcs takes counts from {','.join(map(str, PCS))}")
     a.out = a.out or default_out(a)
