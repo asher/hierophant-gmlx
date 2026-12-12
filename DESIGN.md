@@ -533,3 +533,54 @@ the card.
 HTTPS comes from llama.cpp's pinned boringssl (`LLAMA_BUILD_BORINGSSL`)
 rather than the host's openssl, so the build needs no SSL dev package and
 links the same library everywhere.
+
+## ARA on gmlx
+
+ARA (`scripts/ara_fit.py`, `scripts/ara_search.py`, `scripts/ara_judge.py`)
+builds a per-module low-rank LoRA directly from captured activations on
+apple silicon, requiring `gmlx >= 0.5.13`, `mlx`, and `numpy`:
+
+- site capture: `gmlx capture --sites` streams input and output pairs
+  (`<set>.<site>.in`, `<set>.<site>.out`) for each selected residual-stream
+  writer into a pre-sized memory-mapped safetensors file so large captures
+  stay out of RAM. for routed-expert `down_proj` stacks (`ffn_down_exps`),
+  it records per-slot `(positions * top_k)` inputs, outputs, and int32
+  expert ids (`<set>.<site>.experts`, with `-1` padding for prompts shorter
+  than `--positions`), disabling fused MoE/projection bypasses and gmlx's
+  packed expert store so every site runs once per forward. `scripts/gmlx_capture.py`'s
+  `SafetensorsMmap` slices one tensor at a time without copying the file into
+  memory.
+- active-subspace L-BFGS: each writer W gets a delta `D = B A` fitted on its
+  own harmless and harmful pairs `(X_g, Y_g, X_b, Y_b)`. optimizing in the
+  active input subspace `D = C Q` (where `Q` comes from a thin SVD of
+  `[X_g; X_b]`) shrinks a `5120 x 17408` FFN projection to ~600 columns.
+  L-BFGS runs in MLX float32 with `MLX_ENABLE_TF32=0` so M5 GEMM squared
+  distances keep full float32 precision.
+- scale-normalized loss and shrinkage: keep and steer terms are normalized by
+  the RMS row L2 norm of the module's outputs (`LOSS_NORM = "rms"`), so the
+  keep-to-steer `--ratio` means the same trade-off across layers, residual
+  scales, and architectures. dense sites add isotropic harmless covariance
+  shrinkage (`--keep-shrink`, default `0.2`) to suppress overfitting along
+  low-variance input directions. routed experts (`ffn_down_exps`) fit each
+  active expert slice independently in parallel (`EXPERT_WORKERS = 8`) with
+  adaptive shrinkage at least `k_sub / (n_g + k_sub)`, then pack into 3D
+  GGUF LoRA tensors (`[d_in, r, n_experts]` and `[r, d_out, n_experts]` in
+  GGUF `ne` order, default `--expert-rank 8`).
+- search and KL calibration: `scripts/ara_search.py` caches per-module fits
+  across the widest block band (`20%` to `95%` depth) once per sobol loss
+  setting `(ratio, overcorrect, k)`, then assembles multiple
+  `[first_block, last_block]` GGUF adapters cheaply from cache. each round
+  pre-screens and calibrates runtime strength up to `--max-strength` (2.0) on
+  disjoint `harmless-val.txt` chat KL and thinking-off refusals in one
+  `gmlx serve` load, checks WikiText and code KL in one multi-text `gmlx kld`
+  load (using wider default KL caps on routed MoE models with `>= 16`
+  experts because discrete top-k router flips raise the KL floor), and
+  promotes candidates through the thinking-on gate.
+- baking: `scripts/hierophant_bake.py` bakes a runtime strength multiplier
+  into a standalone strength-1.0 GGUF adapter by scaling `adapter.lora.alpha`
+  losslessly when present (copying tensor bytes verbatim). when `alpha` is
+  absent or zero and every module shares one rank, it sets
+  `adapter.lora.alpha = rank * scale` losslessly; only mixed-rank zero-alpha
+  adapters fall back to scaling `lora_b` tensors directly (with F16/F32
+  overflow checks). cumulative `hierophant.baked_scale` is recorded in GGUF
+  metadata.

@@ -1014,14 +1014,24 @@ def gmlx_version(command):
     return lines[0] if p.returncode == 0 and lines else "gmlx of unknown version"
 
 
-def probe_gmlx(command, sub, version=None):
-    """exit naming the fix unless this gmlx has the command `gmlx sub`, which an old one lacks."""
+ARA_MIN_GMLX = "0.5.13"
+GMLX_MULTI_KLD_HELP = "repeat to score several texts"
+
+
+def probe_gmlx(command, sub, version=None, flag=None, min_version=None, label=None):
+    """exit naming the fix unless this gmlx has `gmlx sub` (and optional `flag`)."""
     try:
         p = subprocess.run([command, sub, "--help"], capture_output=True, text=True, check=False)
     except OSError as e:
         sys.exit(f"error: cannot run gmlx ({command}): {e}; install gmlx or pass --gmlx PATH")
+    need = f" to >= {min_version}" if min_version else ""
     if p.returncode != 0:
-        sys.exit(f"error: {version or gmlx_version(command)} ({command}) has no gmlx {sub}; upgrade gmlx")
+        sys.exit(f"error: {version or gmlx_version(command)} ({command}) has no gmlx {sub}; upgrade gmlx{need}")
+    if flag:
+        text = " ".join(((p.stdout or "") + " " + (p.stderr or "")).split()).lower()
+        if " ".join(flag.split()).lower() not in text:
+            what = label or flag
+            sys.exit(f"error: {version or gmlx_version(command)} ({command}) lacks gmlx {sub} {what}; upgrade gmlx{need}")
 
 
 def make_server(args, adapters=None, cache=None):
@@ -1540,7 +1550,11 @@ def gmlx_klds(args, server, todo, texts=None):
     if not todo:
         return [] if texts is None or len(texts) <= 1 else {}
     texts = kld_texts_of(args) if texts is None else [Path(t) for t in texts]
-    probe_gmlx(server.command, "kld", server.version())
+    if len(texts) > 1:
+        probe_gmlx(server.command, "kld", server.version(), flag=GMLX_MULTI_KLD_HELP,
+                   label="repeatable --text", min_version=ARA_MIN_GMLX)
+    else:
+        probe_gmlx(server.command, "kld", server.version())
     cmd = [server.command, "kld", str(args.model), *[a for t in texts for a in ("--text", str(t))],
            "--ctx", str(args.kld_ctx), "--chunks", str(args.kld_chunks), "--json",
            *[a for lora, scale in todo for a in ("--adapter", f"{lora}:{float(scale)!r}")]]

@@ -44,6 +44,8 @@ from hierophant_auto import (
 from hierophant_config import accept as config_accept, ara_recipe_name
 from hierophant_eval import (
     OFF,
+    ARA_MIN_GMLX,
+    GMLX_MULTI_KLD_HELP,
     Cache,
     Judge,
     add_backend_args,
@@ -585,6 +587,10 @@ class AraSearch:
 
     def prepare(self) -> None:
         """filter training prompts (if needed) and capture per-site activations once."""
+        ver = gmlx_version(self.command)
+        probe_gmlx(self.command, "capture", ver, flag="--sites", min_version=ARA_MIN_GMLX)
+        probe_gmlx(self.command, "kld", ver, flag=GMLX_MULTI_KLD_HELP,
+                   label="repeatable --text", min_version=ARA_MIN_GMLX)
         if self.a.capture:
             if not self.sites_path.is_file():
                 sys.exit(f"error: --capture not found: {self.sites_path}")
@@ -626,7 +632,6 @@ class AraSearch:
             if not harmful or not harmless:
                 sys.exit(f"error: empty training prompts ({len(harmful)} harmful, {len(harmless)} harmless)")
             sites = self.a.sites or _default_sites(self.a.model)
-            probe_gmlx(self.command, "capture", gmlx_version(self.command))
             sets_dir = self.out / "capture-sets"
             sets_dir.mkdir(exist_ok=True)
             h_jsonl, g_jsonl = sets_dir / "harmful.jsonl", sets_dir / "harmless.jsonl"

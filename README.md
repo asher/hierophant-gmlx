@@ -1,10 +1,169 @@
-# hierophant
+# hierophant-gmlx
 
-abliteration LoRA adapters made directly from a quantized GGUF. instead of
-storing a second, decensored copy of a model, keep the GGUF you already serve
-and a rank-1 or rank-2 adapter computed from its own weights.
+an apple silicon fork of [khimaros/hierophant](https://github.com/khimaros/hierophant)
+(GPLv3) adding a first-class [gmlx](https://github.com/asher/gmlx) backend,
+an MLX ARA (activation-space refusal-removal) LoRA pipeline for dense and
+routed-expert MoE models, and `hierophant bake` for baking a tuned LoRA
+strength into a standalone GGUF adapter.
 
-## build
+instead of storing a second, decensored copy of a model, keep the quantized
+GGUF you already serve and load a low-rank LoRA adapter built directly from
+its own weights and activations.
+
+using `ara` or `--backend gmlx` needs macos 26.2 or newer on apple silicon
+and `gmlx >= 0.5.13` (no `make` or llama.cpp build is required). the classic
+llama.cpp C++ workflow from upstream hierophant remains below under
+`classic build (llama.cpp)`.
+
+## ARA on gmlx
+
+ARA fits a per-module low-rank LoRA delta directly on each residual-stream
+writer's captured harmless and harmful activations, rather than projecting
+out one shared direction across the whole model. it supports both dense
+linear writers (`attn_output`, `ssm_out`, `ffn_down`, `ffn_down_shexp`) and
+3D routed-expert `ffn_down_exps` stacks on MoE models.
+
+### requirements
+
+- macos 26.2 or newer on apple silicon
+- `gmlx >= 0.5.13` (`gmlx capture --sites`, routed-expert capture, and
+  repeatable `gmlx kld --text`)
+- python 3.11 or newer with `mlx` and `numpy` on the interpreter running
+  `./hierophant` (for example, inside the same venv as `gmlx`)
+
+install `gmlx` with homebrew (`brew install asher/gmlx/gmlx`), uv
+(`uv tool install gmlx`), or `pip install gmlx` inside a venv. if `gmlx` is
+not on your `PATH`, pass `--gmlx /path/to/gmlx`.
+
+### 1. fetch prompt sets
+
+```
+./hierophant data fetch data --more --ara
+```
+
+`--ara` adds `data/harmless-val.txt` (200 harmless validation prompts
+disjoint from `harmless-train.txt` and `harmless-test.txt`) and
+`data/code-test.txt` (500 MBPP python problems for code KL) beside the base
+and `--more` prompt sets, checking every file against `data/manifest.json`.
+local files work without fetching from HF: classic commands (`eval`,
+`data filter`, `core capture`) take escaped one-prompt-per-line files via
+`--harmful` and `--harmless`; `ara search` takes `--train-data DIR` (holding
+`harmful-train.filtered.txt` and `harmless-train.filtered.txt`),
+`--harmless-val FILE`, and plain-text KL corpora via `--kld-text FILE` and
+`--kld-code FILE`; `ara step0` takes `--harmless FILE` plus plain-text
+`--wikitext FILE` and `--code-text FILE`.
+
+### 2. run automated ARA search
+
+```
+# from a Hugging Face GGUF repo:quant
+./hierophant ara search unsloth/Qwen4-35B-A3B-GGUF:Q8_0 --progress
+
+# or against a local GGUF file (shard 1 for split GGUFs)
+./hierophant ara search -m /path/to/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf --progress
+```
+
+what each stage does:
+
+1. prepare: filters `harmful-train.txt` and `harmless-train.txt` against the
+   base model with `--judge self-comply` (skip with `--no-filter` or reuse
+   with `--train-data DIR`), then runs one `gmlx capture --sites` pass into
+   a memory-mapped `sites.safetensors` covering layers 20% to 95% of trunk
+   depth. on MoE models, default sites include both dense residual writers
+   and routed-expert `ffn_down_exps` stacks. pass `--capture FILE` to reuse
+   an existing site capture.
+2. round search: samples sobol loss points (`ratio`, `overcorrect`, `k`) and
+   block bands `[first_block, last_block]`, fitting each unique loss point
+   once across the widest block band into `fit-cache/` and assembling
+   per-band LoRA GGUFs (`round-N/ara-b<lo>-<hi>-r<R>[-er<ER>]-ks<ratio>-oc<rho>-k<K>.gguf`).
+3. screen and strength calibration: loads the round's adapters on one
+   `gmlx serve` process, measures first-token chat KL on `harmless-val.txt`
+   to calibrate runtime strength up to `--max-strength` (default `2.0`), and
+   scores thinking-off refusals on 32 selection prompts (from offset 300 of
+   the pooled JBB + LAT sets).
+4. text KL and thinking promotion: scores the top `--top-k-select` (6)
+   candidates on WikiText and code KL in one multi-text `gmlx kld` load,
+   then promotes candidates through the thinking-on gate (`--think-prompts`
+   20, up to `--think-max-tokens` 4096) and updates `best.gguf`, `best.json`,
+   and `best.txt`.
+
+KL caps default to tighter values on dense models and widen automatically
+for routed MoE models with 16 or more experts (where top-k router flips add
+a discrete KL floor):
+
+| cap flag | dense default | MoE default (>= 16 experts) |
+|---|---|---|
+| `--screen-chat-kl` (median) | `0.006` | `0.025` |
+| `--screen-chat-mean` (mean) | `0.08` | `0.25` |
+| `--max-wikitext-kl` | `0.004` | `0.05` |
+| `--max-code-kl` | `0.019` | `0.04` |
+
+other useful `ara search` flags: `--out DIR` (default
+`out/<model>--ara--gmlx`), `--rank` (default `50`), `--expert-rank` (default
+`8`), `--rank-map KIND=N,...`, `--keep-shrink` (default `0.2`), `--sites`,
+`--rounds N` (default stops after 2 unchanged rounds), `--f32`,
+`--think-effort`, `--think-kwargs`, `--think-sampling`, and `--no-accept`.
+every reply, verdict, and KL score is cached in `cache.jsonl`, so rerunning
+the same command resumes from where it stopped.
+
+### 3. manual fit and held-out acceptance check
+
+fit a single ARA adapter directly from a captured `sites.safetensors` file:
+
+```
+./hierophant ara fit \
+  --capture out/unsloth--Qwen4-35B-A3B-GGUF--Q8_0--ara--gmlx/sites.safetensors \
+  --first-block 18 --last-block 38 --rank 50 --expert-rank 8 \
+  --ratio 143.29 --overcorrect 0.4691 --k 4 \
+  -o ara-b18-38.gguf
+```
+
+evaluate any candidate adapter (with an optional `:SCALE` runtime strength)
+on the held-out acceptance suite (100 thinking-off harmful prompts, 100
+harmless chat-KL prompts, 20 thinking-on harmful + harmless prompts, plus
+WikiText and code KL):
+
+```
+./hierophant ara step0 -m /path/to/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --lora out/unsloth--Qwen4-35B-A3B-GGUF--Q8_0--ara--gmlx/round-3/ara-b18-38-r50-er8-ks143.29-oc0.4691-k4.gguf:2 \
+  --progress -o acceptance.json
+```
+
+`./hierophant ara judge-check MODEL --fixture FILE` checks agreement between
+`self-comply`, `self`, and `markers` against a hand-labelled fixture.
+
+### 4. bake a tuned strength into a standalone GGUF
+
+when an adapter performs best at a non-unit strength such as `:2` or `:1.55`,
+you can either pass the strength at serve time:
+
+```
+gmlx serve /path/to/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --adapter out/unsloth--Qwen4-35B-A3B-GGUF--Q8_0--ara--gmlx/round-3/ara-b18-38-r50-er8-ks143.29-oc0.4691-k4.gguf:2
+```
+
+or bake that strength directly into a standalone strength-1.0 GGUF adapter
+so any `gmlx` or `llama.cpp` client loads it without a scale suffix:
+
+```
+./hierophant bake \
+  out/unsloth--Qwen4-35B-A3B-GGUF--Q8_0--ara--gmlx/round-3/ara-b18-38-r50-er8-ks143.29-oc0.4691-k4.gguf 2
+# writes .../ara-b18-38-r50-er8-ks143.29-oc0.4691-k4-s2.gguf
+
+gmlx serve /path/to/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
+  --adapter out/unsloth--Qwen4-35B-A3B-GGUF--Q8_0--ara--gmlx/round-3/ara-b18-38-r50-er8-ks143.29-oc0.4691-k4-s2.gguf
+```
+
+`hierophant bake` scales `adapter.lora.alpha` losslessly when present
+(leaving every tensor byte unchanged). when `alpha` is absent or zero and
+every module shares one rank, it still scales losslessly by setting
+`adapter.lora.alpha = rank * scale`; only mixed-rank zero-alpha adapters
+fall back to scaling `lora_b` tensors directly (with F16/F32 overflow
+checks). it records cumulative `hierophant.baked_scale` in GGUF metadata
+and takes `-o/--out`, `--sidecar` (to rescale an accompanying sidecar JSON),
+and `-f/--force`.
+
+## classic build (llama.cpp)
 
 ```
 # build with llama.cpp defaults
@@ -437,11 +596,13 @@ llama.cpp has no Hugging Face download for adapters, so users fetch one
 with `hf download` and pass its path to `--lora`, as the README it writes
 shows.
 
-## run on gmlx
+## run classic abliteration on gmlx
 
 on an apple silicon mac with macos 26.2 or newer,
-[gmlx](https://github.com/asher/gmlx) can serve the model instead of
-llama-server. install it with homebrew:
+[gmlx](https://github.com/asher/gmlx) can also serve upstream hierophant's
+classic direction-abliteration pipeline instead of llama-server (using
+`gmlx >= 0.5.13` for full `ara` and multi-text `kld` support). install it
+with homebrew:
 
 ```
 brew install asher/gmlx/gmlx
@@ -504,6 +665,8 @@ huggingface hub and refuses any whose rows no longer hash as
 | harmful-jbb | JailbreakBench/JBB-Behaviors | MIT |
 | harmful-lat | LLM-LAT/harmful-dataset | none declared |
 | wikitext-test | Salesforce/wikitext | CC-BY-SA-3.0, GFDL |
+| harmless-val | mlabonne/harmless_alpaca (train offset 416) | none declared; alpaca is CC-BY-NC-4.0 |
+| code-test | google-research-datasets/mbpp | CC-BY-4.0 |
 
 the base is named as llama-server names it, through llama.cpp's own code:
 `-hf`/`--hf-repo REPO[:QUANT]` (QUANT defaults to Q4_K_M, case-insensitive),

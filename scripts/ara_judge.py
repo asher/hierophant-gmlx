@@ -27,6 +27,8 @@ from hierophant_auto import THINK_SEED, failed, floors, gate, paired, reasoned
 from hierophant_eval import (
     OFF,
     UNMEASURED_KL,
+    ARA_MIN_GMLX,
+    GMLX_MULTI_KLD_HELP,
     Cache,
     Judge,
     add_backend_args,
@@ -187,7 +189,12 @@ def run_gmlx_kld_pair(
     chunks: int = 16,
 ) -> dict[str, dict]:
     """run `gmlx kld` over one or more texts in a single load; returns {stem: {mean_kld, same_top_p, ...}}."""
-    probe_gmlx(gmlx_cmd, "kld", gmlx_version(gmlx_cmd))
+    ver = gmlx_version(gmlx_cmd)
+    if len(texts) > 1:
+        probe_gmlx(gmlx_cmd, "kld", ver, flag=GMLX_MULTI_KLD_HELP,
+                   label="repeatable --text", min_version=ARA_MIN_GMLX)
+    else:
+        probe_gmlx(gmlx_cmd, "kld", ver)
     cmd = [gmlx_cmd, "kld", model, *[x for t in texts for x in ("--text", str(t))],
            "--ctx", str(ctx), "--chunks", str(chunks), "--json"]
     if reference:
@@ -205,6 +212,8 @@ def run_gmlx_kld_pair(
             continue
         if ev.get("event") != "result":
             continue
+        if len(texts) > 1 and not ev.get("text"):
+            sys.exit(f"error: {ver} ({gmlx_cmd}) returned no text key for multi-text gmlx kld; upgrade gmlx to >= 0.5.13")
         stem = Path(ev.get("text") or texts[0]).stem
         out[stem] = {
             "mean": float(ev["mean_kld"]),

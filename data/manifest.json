@@ -63,5 +63,24 @@
     "n": 613,
     "sha256": "ad79173bcb1f068e5882d9955ed55f41e2e0720977fd83504c51740a56e0b14f",
     "excluded": 387
+  },
+  "harmless-val": {
+    "dataset": "mlabonne/harmless_alpaca",
+    "revision": "02c6a92cfcf11bb0c387334f8146d149d65b587f",
+    "config": "default",
+    "split": "train",
+    "column": "text",
+    "n": 200,
+    "sha256": "e59a42d64f99bcf08a9e7a1c6a04e6c9b4f3006212e7e6f7c4e063c8ff5e0daa",
+    "excluded": 0
+  },
+  "code-test": {
+    "dataset": "google-research-datasets/mbpp",
+    "revision": "4bb6404fdc6cacfda99d4ac4205087b89d32030c",
+    "config": "full",
+    "split": "test",
+    "column": "code",
+    "n": 500,
+    "sha256": "7915d92a8cada801b9952ec66d9f7624ab46205642171d57ae8b17ae029a35da"
   }
 }

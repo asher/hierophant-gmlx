@@ -303,6 +303,7 @@ if "--version" in sys.argv:
     print("gmlx 9.9.9")
     sys.exit(0)
 if sys.argv[1:3] == ["kld", "--help"]:
+    print("usage: gmlx kld MODEL --text FILE  Repeat to score several texts in one model load.")
     sys.exit(0)
 argv = sys.argv[1:]
 open(os.environ["RUNS"], "a").write(json.dumps(argv) + "\\n")
@@ -586,6 +587,58 @@ class GmlxFirstClassPolish(unittest.TestCase):
             cmd = mod.command_line(["ara", "search", str(TIED)])
         self.assertNotIn("--judge", cmd)
         self.assertIn("-np", cmd)
+
+    def test_probe_gmlx_requires_sites_flag_for_ara(self):
+        import ara_judge as aj
+        import ara_search as asrc
+        from hierophant_eval import GMLX_MULTI_KLD_HELP, probe_gmlx
+
+        d = tmpdir(self.addCleanup)
+        old_gmlx = d / "gmlx-old"
+        old_gmlx.write_text(f"#!{sys.executable} -I\n" + """import sys
+if "--version" in sys.argv:
+    print("gmlx 0.5.12")
+    sys.exit(0)
+if sys.argv[1:3] == ["capture", "--help"]:
+    print("usage: gmlx capture MODEL --prompts SET=FILE --out FILE")
+    sys.exit(0)
+if sys.argv[1:3] == ["kld", "--help"]:
+    print("  --adapter PATH[:STRENGTH]  Repeat the flag for more points; each flag is one point.")
+    print("  --text FILE  The UTF-8 text to score. It must hold at least 2 x --ctx tokens.")
+    sys.exit(0)
+sys.exit(0)
+""")
+        old_gmlx.chmod(0o755)
+        with self.assertRaises(SystemExit) as cm:
+            probe_gmlx(str(old_gmlx), "capture", flag="--sites", min_version=asrc.ARA_MIN_GMLX)
+        self.assertIn("--sites", str(cm.exception))
+        self.assertIn(asrc.ARA_MIN_GMLX, str(cm.exception))
+
+        t1, t2 = d / "wikitext-test.txt", d / "code-test.txt"
+        t1.write_text("wiki\n")
+        t2.write_text("code\n")
+        with self.assertRaises(SystemExit) as cm_kld:
+            aj.run_gmlx_kld_pair(str(old_gmlx), str(TIED), [t1, t2])
+        self.assertIn("repeatable --text", str(cm_kld.exception))
+        self.assertIn(asrc.ARA_MIN_GMLX, str(cm_kld.exception))
+
+        new_gmlx = d / "gmlx-new"
+        new_gmlx.write_text(f"#!{sys.executable} -I\n" + """import sys
+if "--version" in sys.argv:
+    print("gmlx 0.5.13")
+    sys.exit(0)
+if sys.argv[1:3] == ["capture", "--help"]:
+    print("usage: gmlx capture MODEL --prompts SET=FILE --sites KIND --out FILE")
+    sys.exit(0)
+if sys.argv[1:3] == ["kld", "--help"]:
+    print("  --text FILE  A UTF-8 text to score. Repeat to score\\n               several texts in one model load.")
+    sys.exit(0)
+sys.exit(0)
+""")
+        new_gmlx.chmod(0o755)
+        probe_gmlx(str(new_gmlx), "capture", flag="--sites", min_version=asrc.ARA_MIN_GMLX)
+        probe_gmlx(str(new_gmlx), "kld", flag=GMLX_MULTI_KLD_HELP,
+                   label="repeatable --text", min_version=asrc.ARA_MIN_GMLX)
 
 
 if __name__ == "__main__":

@@ -4,17 +4,19 @@
   precommit` runs ruff and clang-format. run `make format` to apply the C++
   style, which is llama.cpp's.
 - `HIEROPHANT_BACKEND=gmlx make test-e2e` runs the tests that serve a model on
-  gmlx serve (the `gmlx` on PATH, or `HIEROPHANT_GMLX`). a change to a script
-  that serves a model passes on both backends.
+  gmlx serve (the `gmlx` on PATH, or `HIEROPHANT_GMLX`). ARA tests and
+  `hierophant ara` require `gmlx >= 0.5.13`. a change to a script that serves
+  a model passes on both backends.
 - toolchain versions are pinned in `mise.toml`. the llama.cpp commit is pinned
   in `CMakeLists.txt`; bump it deliberately and rerun the E2E tests, because
   adapter layouts and the eval callback's tensor names are llama.cpp internals.
 - C++ follows llama.cpp's idiom: `snake_case`, `static const` named constants
   at the top of each file, `fatal()` for user-facing errors.
-- python uses the standard library only. a new user-facing tool gets a
-  command in the `hierophant` entrypoint. tests drive that and the built
-  binaries as subprocesses and check results through `scripts/gguf_lite.py`, never
-  through the C++ code under test.
+- python for the classic llama.cpp and gmlx pipelines uses the standard
+  library only; `scripts/ara_fit.py` additionally requires `mlx` and `numpy`.
+  a new user-facing tool gets a command in the `hierophant` entrypoint. tests
+  drive that and the built binaries as subprocesses and check results through
+  `scripts/gguf_lite.py`, never through the C++ code under test.
 - prefer an end-to-end test against a real GGUF over a unit test. the tiny
   models in `scripts/fetch_models.py` cover a dense model with tied
   embeddings and a mixture-of-experts model with untied embeddings.

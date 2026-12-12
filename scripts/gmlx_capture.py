@@ -21,6 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gguf_lite import KV_BOOL, KV_F32, KV_STRING, KV_U32, TYPE_F16, TYPE_F32, Reader, write
 from hierophant_eval import (
+    ARA_MIN_GMLX,
     BIN,
     add_model_args,
     entry,
@@ -144,6 +145,7 @@ class Progress:
 def run_site_capture(command, model, sets, out, sites, layers="", positions=1, think=False, system="",
                      lora="", lora_scale=1.0, f32=False, progress=False):
     """run `gmlx capture --sites` directly into a safetensors file; returns its result event."""
+    probe_gmlx(command, "capture", gmlx_version(command), flag="--sites", min_version=ARA_MIN_GMLX)
     cmd = [command, "capture", str(model), *[a for name, path in sets.items() for a in ("--prompts", f"{name}={path}")],
            "--sites", sites if isinstance(sites, str) else ",".join(sites),
            *(["--layers", str(layers)] if layers else []),
