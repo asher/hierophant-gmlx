@@ -54,6 +54,8 @@ each command's --help lists its options.
                     --upload sends them, or upload = true in the machine's
                     config, unless --no-upload; REPO:QUANT with no config and
                     ADAPTER files take --license and --user
+  bake ADAPTER SCALE
+                    bake a strength multiplier into a LoRA GGUF for strength 1.0
   prune MODEL       list what no round will read again; --yes deletes it
   curves MODEL      search weight curves over --split-dir adapters
   ara fit           fit an ARA LoRA GGUF from a gmlx site capture (MLX Python)
@@ -87,6 +89,7 @@ COMMANDS = {
     "ara judge-check": ("ara_judge.py", ("judge-check",), True),
     "ara step0": ("ara_judge.py", ("step0",), True),
     "publish": ("hierophant_publish.py", (), False),
+    "bake": ("hierophant_bake.py", (), False),
     "data fetch": ("fetch_datasets.py", (), False),
     "data models": ("fetch_models.py", (), False),
     "data filter": ("filter_prompts.py", (), False),

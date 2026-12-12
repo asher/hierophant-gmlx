@@ -7,8 +7,8 @@ from array import array
 MAGIC = b"GGUF"
 VERSION = 3  # what ggml writes
 DEFAULT_ALIGNMENT = 32
-TYPE_F32, TYPE_F16 = 0, 1
-TYPE_SIZES = {TYPE_F32: 4, TYPE_F16: 2}
+TYPE_F32, TYPE_F16, TYPE_BF16 = 0, 1, 30
+TYPE_SIZES = {TYPE_F32: 4, TYPE_F16: 2, TYPE_BF16: 2}
 SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 KV_U32, KV_F32, KV_BOOL, KV_STRING, KV_ARRAY = 4, 6, 7, 8, 9
 
@@ -34,9 +34,12 @@ class Reader:
         self.pos = 4
         self.version, n_tensors, n_kv = self._take("<IQQ")
         self.types = {}  # each key's gguf type, KV_ARRAY for an array
+        self.array_types = {}  # element gguf type for each KV_ARRAY key
         self.kv = dict(self._kv() for _ in range(n_kv))
         self.tensors = dict(self._tensor_info() for _ in range(n_tensors))
         align = self.kv.get("general.alignment", DEFAULT_ALIGNMENT)
+        if not isinstance(align, int) or isinstance(align, bool) or align < 1:
+            raise ValueError(f"{path}: invalid general.alignment {align!r}")
         self.data_start = (self.pos + align - 1) // align * align
 
     def _take(self, fmt):
@@ -62,6 +65,10 @@ class Reader:
         key = self._str()
         (t,) = self._take("<I")
         self.types[key] = t
+        if t == KV_ARRAY:
+            et, n = self._take("<IQ")
+            self.array_types[key] = et
+            return key, [self._value(et) for _ in range(n)]
         return key, self._value(t)
 
     def _tensor_info(self):
@@ -72,8 +79,10 @@ class Reader:
         return name, {"ne": ne, "type": t, "offset": offset}
 
     def raw(self, name):
-        """a tensor's data as it is stored, for an f32 or f16 tensor."""
+        """a tensor's data as it is stored, for an f32, f16, or bf16 tensor."""
         info = self.tensors[name]
+        if info["type"] not in TYPE_SIZES:
+            raise ValueError(f"tensor {name} has unsupported type {info['type']}")
         n = TYPE_SIZES[info["type"]]
         for d in info["ne"]:
             n *= d
@@ -109,33 +118,47 @@ def _str(s):
     return struct.pack("<Q", len(raw)) + raw
 
 
-def _kv_bytes(key, kind, value):
+def _val_bytes(kind, value):
     if kind == KV_STRING:
-        return _str(key) + struct.pack("<I", kind) + _str(value)
-    return _str(key) + struct.pack("<I", kind) + struct.pack("<" + SCALARS[kind], value)
+        return _str(value)
+    if kind == KV_ARRAY:
+        et, items = value
+        out = bytearray(struct.pack("<IQ", et, len(items)))
+        for item in items:
+            out += _val_bytes(et, item)
+        return bytes(out)
+    return struct.pack("<" + SCALARS[kind], value)
+
+
+def _kv_bytes(key, kind, value):
+    return _str(key) + struct.pack("<I", kind) + _val_bytes(kind, value)
 
 
 def f32_bytes(values):
     return array("f", values).tobytes()
 
 
-def write(path, kv, tensors):
+def write(path, kv, tensors, *, preserve_dims=False):
     """a gguf laid out as ggml's gguf_write_to_file lays it out. kv is (key, type, value)
-    in order, with a KV_* scalar or string type; tensors are (name, ne, type, data) in
-    order, ne[0] varying fastest and data the raw little-endian values, each tensor's
-    data padded to the alignment."""
+    in order, with a KV_* scalar, string, or (elem_type, items) array value; tensors are
+    (name, ne, type, data) in order, ne[0] varying fastest and data the raw little-endian
+    values, each tensor's data padded to the alignment."""
     align = next((v for k, _, v in kv if k == "general.alignment"), DEFAULT_ALIGNMENT)
+    if not isinstance(align, int) or isinstance(align, bool) or align < 1:
+        raise ValueError(f"invalid general.alignment {align!r}")
     head = bytearray(MAGIC + struct.pack("<IQQ", VERSION, len(tensors), len(kv)))
     for key, kind, value in kv:
         head += _kv_bytes(key, kind, value)
     offset = 0
     for name, ne, kind, data in tensors:
+        if kind not in TYPE_SIZES:
+            raise ValueError(f"tensor {name} has unsupported type {kind}")
         n = 1
         for d in ne:
             n *= d
         if len(data) != n * TYPE_SIZES[kind]:
             raise ValueError(f"tensor {name} holds {len(data)} bytes, not the {n * TYPE_SIZES[kind]} of {ne}")
-        dims = ne[:n_dims(ne)]
+        dims = list(ne) if preserve_dims else ne[:n_dims(ne)]
         head += _str(name) + struct.pack(f"<I{len(dims)}QIQ", len(dims), *dims, kind, offset)
         offset += len(data) + -len(data) % align
     head += bytes(-len(head) % align)
