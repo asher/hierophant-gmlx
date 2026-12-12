@@ -21,7 +21,8 @@ ARA fits a per-module low-rank LoRA delta directly on each residual-stream
 writer's captured harmless and harmful activations, rather than projecting
 out one shared direction across the whole model. it supports both dense
 linear writers (`attn_output`, `ssm_out`, `ffn_down`, `ffn_down_shexp`) and
-3D routed-expert `ffn_down_exps` stacks on MoE models.
+3D routed-expert `ffn_down_exps` stacks on MoE models. ARA currently targets
+gmlx and MLX (see `DESIGN.md` for what a llama.cpp port needs).
 
 ### requirements
 

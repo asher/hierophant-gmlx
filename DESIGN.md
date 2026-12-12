@@ -584,3 +584,14 @@ apple silicon, requiring `gmlx >= 0.5.13`, `mlx`, and `numpy`:
   adapters fall back to scaling `lora_b` tensors directly (with F16/F32
   overflow checks). cumulative `hierophant.baked_scale` is recorded in GGUF
   metadata.
+- llama.cpp portability: ARA currently targets gmlx and MLX. porting it to
+  the llama.cpp backend needs three pieces: (1) per-site input/output capture
+  in `src/capture.cpp` (tapping both inputs and outputs of each dense writer
+  and, for MoE models, `ffn_down_exps` inputs, outputs, and routed expert ids
+  streamed into a memory-mapped file matching `SafetensorsMmap`), (2) a
+  non-MLX solver backend for `scripts/ara_fit.py`'s active-subspace float32
+  L-BFGS (for example torch, scipy, or C++ over the same capture and
+  `gguf_lite.py` GGUF writer), and (3) enabling `--backend llama.cpp` in
+  `scripts/ara_search.py` and `scripts/ara_judge.py` using `llama-server` and
+  `hierophant core kl` (either running `core kl` per text or extending
+  `src/kl.cpp` to score multiple `--text` corpora in one load).
