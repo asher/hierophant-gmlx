@@ -1727,6 +1727,10 @@ def ara_of(kv):
     }
     if "hierophant.ara.w_row" in kv:
         out["w_row"] = float(kv["hierophant.ara.w_row"])
+    if "hierophant.ara.keep_shrink" in kv:
+        out["keep_shrink"] = float(kv["hierophant.ara.keep_shrink"])
+    if "hierophant.ara.loss_norm" in kv:
+        out["loss_norm"] = str(kv["hierophant.ara.loss_norm"])
     if "hierophant.ara.expert_rank" in kv:
         out["expert_rank"] = int(kv["hierophant.ara.expert_rank"])
     if "hierophant.ara.rank_map" in kv and kv["hierophant.ara.rank_map"]:

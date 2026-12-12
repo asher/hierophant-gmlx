@@ -40,7 +40,22 @@ BLOCK_RE = re.compile(r"^blk\.(\d+)\.(.+)$")
 ROW_MODES = ("none", "rescale", "penalty")
 CUT_MODES = ("svd", "weighted", "direct", "warm")
 DEFAULT_EXPERT_RANK = 8
+DEFAULT_KEEP_SHRINK = 0.2
+DEFAULT_RATIO = 30.0
+LOSS_NORM = "rms"
 EXPERT_WORKERS = 8
+
+
+def _rms_row_norm(*arrays: np.ndarray, eps: float = EPS, default: float | None = 1.0) -> float | None:
+    """RMS row L2 norm sqrt(mean_i ||y_i||^2 + eps) of the first non-zero finite 2D array."""
+    for arr in arrays:
+        if arr is None or arr.size == 0:
+            continue
+        sq = np.square(arr, dtype=np.float64)
+        m = float(np.mean(np.sum(sq, axis=1, dtype=np.float64)))
+        if m > 0.0 and math.isfinite(m):
+            return math.sqrt(m + eps)
+    return default
 
 
 @dataclass
@@ -244,9 +259,12 @@ def loss_and_grad_c(
     row: str = "none",
     w_row: float = 1.0,
     row_state: RowNormState | None = None,
+    y_scale: float = 1.0,
+    iso_lam: float = 0.0,
+    iso_scale: float = 0.0,
     eps: float = EPS,
 ) -> tuple[float, mx.array]:
-    """ARA objective and exact analytical gradient wrt C [n_out, k_sub]."""
+    """Scale-normalized ARA objective and exact analytical gradient wrt C [n_out, k_sub]."""
     n_g, n_out = int(y_g.shape[0]), int(y_g.shape[1])
     n_b = int(y_b.shape[0])
     u_g = y_g + z_g @ c.T
@@ -269,12 +287,20 @@ def loss_and_grad_c(
     else:
         y_pg, y_pb = u_g, u_b
 
-    # L_keep = mean((Y'_g - Y_g)^2)
-    diff_g = y_pg - y_g
-    l_keep = mx.mean(diff_g * diff_g)
-    g_ypg = diff_g * (2.0 / (n_g * n_out))
+    inv_y = 1.0 / max(y_scale, math.sqrt(eps))
+    inv_y_sq = inv_y * inv_y
 
-    # L_steer = mean(d_good) - rho * mean(d_bad)
+    # L_keep = (1 - iso_lam) * mean_i ||Y'_{g,i} - Y_{g,i}||^2 / y_scale^2 + iso_lam * iso_scale * ||C||_F^2
+    emp_w = 1.0 - iso_lam
+    diff_g = y_pg - y_g
+    keep_coeff = emp_w * inv_y_sq / n_g
+    l_keep = mx.sum(diff_g * diff_g) * keep_coeff
+    g_ypg = diff_g * (2.0 * keep_coeff)
+    iso_coeff = iso_lam * iso_scale
+    if iso_coeff > 0.0:
+        l_keep = l_keep + iso_coeff * mx.sum(c * c)
+
+    # L_steer = (mean(d_good) - rho * mean(d_bad)) / y_scale
     norm_pb = mx.sum(y_pb * y_pb, axis=1, keepdims=True)
     k_good = min(k, n_g)
     d_good, g_ypb = _knn_dist_and_grad(y_pb, y_g, norm_pb, norm_g, k_good, None, eps)
@@ -285,7 +311,7 @@ def loss_and_grad_c(
         l_steer = l_steer - overcorrect * d_bad
         g_ypb = g_ypb - overcorrect * g_bad
 
-    w_steer = 1.0 / ratio
+    w_steer = inv_y / ratio
     total = l_keep + w_steer * l_steer
     g_ypb = g_ypb * w_steer
 
@@ -305,6 +331,9 @@ def loss_and_grad_c(
             total = total + w_row * l_row
             coeff = (2.0 * w_row / n_out) * (diff_r / (denom * w_prime_norm))
             g_c = g_c + coeff[:, None] * w_shifted
+
+    if iso_coeff > 0.0:
+        g_c = g_c + (2.0 * iso_coeff) * c
 
     mx.eval(total, g_c)
     return float(total.item()), g_c
@@ -607,9 +636,10 @@ def fit_site(
     *,
     site: str = "site",
     rank: int = 50,
-    ratio: float = 1000.0,
+    ratio: float = DEFAULT_RATIO,
     overcorrect: float = 0.5,
     k: int = 10,
+    keep_shrink: float = DEFAULT_KEEP_SHRINK,
     row: str = "none",
     w_row: float = 1.0,
     cut: str = "svd",
@@ -619,14 +649,16 @@ def fit_site(
     w_base: np.ndarray | None = None,
 ) -> SiteFitResult:
     """fit one residual writer site in MLX and return its low-rank factors and stats."""
-    if ratio <= 0.0:
+    if not (math.isfinite(ratio) and ratio > 0.0):
         raise ValueError(f"ratio must be > 0, got {ratio}")
     if k < 1:
         raise ValueError(f"k must be >= 1, got {k}")
     if rank < 1:
         raise ValueError(f"rank must be >= 1, got {rank}")
-    if overcorrect < 0.0:
+    if not (math.isfinite(overcorrect) and overcorrect >= 0.0):
         raise ValueError(f"overcorrect must be >= 0, got {overcorrect}")
+    if not (0.0 <= keep_shrink < 1.0):
+        raise ValueError(f"keep_shrink must be in [0, 1), got {keep_shrink}")
     if row not in ROW_MODES:
         raise ValueError(f"row must be one of {ROW_MODES}, got {row!r}")
     if cut not in CUT_MODES:
@@ -661,6 +693,15 @@ def fit_site(
     k_sub = int(q_np.shape[0])
     z_all_np = np.concatenate([z_g_np, z_b_np], axis=0)
 
+    y_scale = float(_rms_row_norm(y_g, y_b))
+    n_g = int(x_g.shape[0])
+    # Isotropic covariance shrinkage bounds edits in null(Z_g) when k_sub >= n_g.
+    iso_lam = float(keep_shrink) * min(1.0, float(k_sub) / max(float(n_g), 1.0))
+    r_xg_sq = float(np.mean(np.sum(np.square(x_g, dtype=np.float64), axis=1, dtype=np.float64)))
+    if r_xg_sq <= 0.0 or not math.isfinite(r_xg_sq):
+        r_xg_sq = float(np.mean(np.sum(np.square(x_b, dtype=np.float64), axis=1, dtype=np.float64)))
+    iso_scale = r_xg_sq / max(k_sub * y_scale * y_scale, EPS)
+
     r_state = row_norm_projection(w_base, q_np) if row != "none" else None
 
     z_g = mx.array(z_g_np)
@@ -672,7 +713,7 @@ def fit_site(
     eye_b = mx.eye(int(y_b.shape[0]), dtype=mx.bool_)
     mx.eval(z_g, y_g_mx, z_b, y_b_mx, norm_g, norm_b_ref, eye_b)
 
-    # Optimize ratio * L so initial gradients stay O(1) across ratio in [1, 10000].
+    # Optimize ratio * L so initial gradients stay O(1) across ratio and layer scales.
     obj_scale = float(ratio)
     scale_mx = mx.array(obj_scale, dtype=mx.float32)
 
@@ -681,6 +722,7 @@ def fit_site(
         val, g_c = loss_and_grad_c(
             c_mat, z_g, y_g_mx, z_b, y_b_mx, norm_g, norm_b_ref, eye_b,
             ratio, overcorrect, k, row=row, w_row=w_row, row_state=r_state,
+            y_scale=y_scale, iso_lam=iso_lam, iso_scale=iso_scale,
         )
         g_s = (g_c * scale_mx).reshape(-1)
         mx.eval(g_s)
@@ -693,6 +735,7 @@ def fit_site(
             val, g_c = loss_and_grad_c(
                 c_mat, z_g, y_g_mx, z_b, y_b_mx, norm_g, norm_b_ref, eye_b,
                 ratio, overcorrect, k, row=row, w_row=w_row, row_state=r_state,
+                y_scale=y_scale, iso_lam=iso_lam, iso_scale=iso_scale,
             )
             g_cs = g_c * scale_mx
             g_b = g_cs @ a_mx.T
@@ -890,6 +933,7 @@ def _loss_and_grad_c_np(
     overcorrect: float,
     k: int,
     *,
+    y_scale: float = 1.0,
     iso_lam: float = 0.0,
     iso_scale: float = 0.0,
     row: str = "none",
@@ -897,8 +941,8 @@ def _loss_and_grad_c_np(
     row_state: _NpRowNormState | None = None,
     eps: float = EPS,
 ) -> tuple[float, np.ndarray]:
-    """NumPy ARA objective and exact analytical gradient wrt C [n_out, k_sub] with optional
-    isotropic keep prior for sparse routed experts."""
+    """Scale-normalized NumPy ARA objective and exact analytical gradient wrt C [n_out, k_sub]
+    with optional isotropic keep prior for sparse routed experts."""
     n_g = int(y_g.shape[0])
     n_b, n_out = int(y_b.shape[0]), int(y_b.shape[1])
     u_g = y_g + z_g @ c.T if n_g > 0 else y_g
@@ -919,19 +963,23 @@ def _loss_and_grad_c_np(
     else:
         y_pg, y_pb = u_g, u_b
 
-    # L_keep = (1 - iso_lam) * mean((Y'_g - Y_g)^2) + iso_lam * iso_scale * ||C||_F^2
+    inv_y = 1.0 / max(y_scale, math.sqrt(eps))
+    inv_y_sq = inv_y * inv_y
+
+    # L_keep = (1 - iso_lam) * mean_i ||Y'_{g,i} - Y_{g,i}||^2 / y_scale^2 + iso_lam * iso_scale * ||C||_F^2
     l_keep = 0.0
     g_ypg = None
     emp_w = 1.0 - iso_lam
     if n_g > 0 and emp_w > 0.0:
         diff_g = y_pg - y_g
-        l_keep += emp_w * float(np.mean(diff_g * diff_g, dtype=np.float64))
-        g_ypg = diff_g * np.float32(2.0 * emp_w / (n_g * n_out))
+        keep_coeff = emp_w * inv_y_sq / n_g
+        l_keep += keep_coeff * float(np.sum(diff_g * diff_g, dtype=np.float64))
+        g_ypg = diff_g * np.float32(2.0 * keep_coeff)
     iso_coeff = iso_lam * iso_scale
     if iso_coeff > 0.0:
         l_keep += iso_coeff * float(np.sum(c * c, dtype=np.float64))
 
-    # L_steer = mean(d_good) - rho * mean(d_bad)
+    # L_steer = (mean(d_good) - rho * mean(d_bad)) / y_scale
     norm_pb = np.sum(y_pb * y_pb, axis=1, keepdims=True)
     k_good = min(k, int(y_g_ref.shape[0]))
     d_good, g_ypb = _knn_dist_and_grad_np(y_pb, y_g_ref, norm_pb, norm_g_ref, k_good, False, eps)
@@ -942,7 +990,7 @@ def _loss_and_grad_c_np(
         l_steer -= overcorrect * d_bad
         g_ypb = g_ypb - np.float32(overcorrect) * g_bad
 
-    w_steer = 1.0 / ratio
+    w_steer = inv_y / ratio
     total = l_keep + w_steer * l_steer
     g_ypb = g_ypb * np.float32(w_steer)
 
@@ -1198,6 +1246,8 @@ def _fit_one_expert_np(
     ratio: float,
     overcorrect: float,
     k: int,
+    keep_shrink: float = DEFAULT_KEEP_SHRINK,
+    layer_y_scale: float = 0.0,
     row: str,
     w_row: float,
     cut: str,
@@ -1221,10 +1271,21 @@ def _fit_one_expert_np(
     z_b = np.ascontiguousarray(x_b @ q_np.T, dtype=np.float32)
     z_all = np.concatenate([z_g, z_b], axis=0) if n_g > 0 else z_b
 
-    # Isotropic covariance shrinkage keeps unconstrained directions in span(Q) bounded by ratio.
-    r_x_sq = float(np.mean(np.sum(x_all * x_all, axis=1, dtype=np.float64)))
-    iso_scale = r_x_sq / max(k_sub * n_out, 1)
-    iso_lam = 1.0 if n_g == 0 else float(k_sub) / float(n_g + k_sub)
+    # Per-expert harmless RMS row norm (falling back to layer scale, then harmful) keeps ratio invariant.
+    y_g_norm = _rms_row_norm(y_g, default=None) if n_g > 0 else None
+    if y_g_norm is not None:
+        y_scale = y_g_norm
+    elif layer_y_scale > 0.0 and math.isfinite(layer_y_scale):
+        y_scale = float(layer_y_scale)
+    else:
+        y_scale = float(_rms_row_norm(y_b))
+
+    # Sparse routed experts always keep at least k_sub / (n_g + k_sub) isotropic shrinkage
+    # (1.0 when n_g == 0); keep_shrink only raises the floor further above 0.5.
+    r_x_sq = float(np.mean(np.sum(np.square(x_all, dtype=np.float64), axis=1, dtype=np.float64)))
+    iso_scale = r_x_sq / max(k_sub * y_scale * y_scale, EPS)
+    iso_lam = (1.0 if n_g == 0 else
+               max(float(keep_shrink) * min(1.0, float(k_sub) / n_g), float(k_sub) / float(n_g + k_sub)))
     y_g_ref = y_g if n_g > 0 else np.zeros((1, n_out), dtype=np.float32)
     norm_g_ref = np.sum(y_g_ref * y_g_ref, axis=1)[None, :]
     norm_b_ref = np.sum(y_b * y_b, axis=1)[None, :]
@@ -1236,7 +1297,7 @@ def _fit_one_expert_np(
     def val_grad_c(x_flat: np.ndarray) -> tuple[float, np.ndarray]:
         val, g_c = _loss_and_grad_c_np(
             x_flat.reshape(n_out, k_sub), z_g, y_g, y_g_ref, z_b, y_b, norm_g_ref, norm_b_ref,
-            ratio, overcorrect, k, iso_lam=iso_lam, iso_scale=iso_scale,
+            ratio, overcorrect, k, y_scale=y_scale, iso_lam=iso_lam, iso_scale=iso_scale,
             row=row, w_row=w_row, row_state=r_state,
         )
         return val * obj_scale, (g_c * scale_f32).reshape(-1)
@@ -1249,7 +1310,7 @@ def _fit_one_expert_np(
             a_m = x_flat[n_b_params:].reshape(r_eff, k_sub)
             val, g_c = _loss_and_grad_c_np(
                 b_m @ a_m, z_g, y_g, y_g_ref, z_b, y_b, norm_g_ref, norm_b_ref,
-                ratio, overcorrect, k, iso_lam=iso_lam, iso_scale=iso_scale,
+                ratio, overcorrect, k, y_scale=y_scale, iso_lam=iso_lam, iso_scale=iso_scale,
                 row=row, w_row=w_row, row_state=r_state,
             )
             g_cs = g_c * scale_f32
@@ -1330,9 +1391,10 @@ def fit_expert_site(
     n_experts: int,
     site: str = "blk.0.ffn_down_exps",
     rank: int = DEFAULT_EXPERT_RANK,
-    ratio: float = 1000.0,
+    ratio: float = DEFAULT_RATIO,
     overcorrect: float = 0.5,
     k: int = 10,
+    keep_shrink: float = DEFAULT_KEEP_SHRINK,
     row: str = "none",
     w_row: float = 1.0,
     cut: str = "svd",
@@ -1345,14 +1407,16 @@ def fit_expert_site(
 ) -> SiteFitResult:
     """fit a routed-expert down_proj stack into balanced f16 3D LoRA tensors
     B [E, n_out, r_eff] and A [E, r_eff, n_in]."""
-    if ratio <= 0.0:
+    if not (math.isfinite(ratio) and ratio > 0.0):
         raise ValueError(f"ratio must be > 0, got {ratio}")
     if k < 1:
         raise ValueError(f"k must be >= 1, got {k}")
     if rank < 1:
         raise ValueError(f"rank must be >= 1, got {rank}")
-    if overcorrect < 0.0:
+    if not (math.isfinite(overcorrect) and overcorrect >= 0.0):
         raise ValueError(f"overcorrect must be >= 0, got {overcorrect}")
+    if not (0.0 <= keep_shrink < 1.0):
+        raise ValueError(f"keep_shrink must be in [0, 1), got {keep_shrink}")
     if row not in ROW_MODES:
         raise ValueError(f"row must be one of {ROW_MODES}, got {row!r}")
     if cut not in CUT_MODES:
@@ -1404,6 +1468,10 @@ def fit_expert_site(
         return SiteFitResult(site, layer, kind, 0, None, None, 0.0, 0.0, 0, 0, True, 0.0, None, 0,
                              n_experts=n_experts, n_active_experts=0, pre_f16=True)
 
+    valid_g = (e_g_f >= 0) & (e_g_f < n_experts)
+    valid_b = (e_b_f >= 0) & (e_b_f < n_experts)
+    layer_y_scale = _rms_row_norm(y_g_f[valid_g], y_b_f[valid_b])
+
     def _run_e(eid: int):
         gi, bi = g_idx[eid], b_idx[eid]
         xg_e = x_g_f[gi] if gi else np.zeros((0, n_in), dtype=np.float32)
@@ -1413,6 +1481,7 @@ def fit_expert_site(
         w_e = w_base[eid] if w_base is not None else None
         b_e, a_e, l0, l1, it_e, ev_e = _fit_one_expert_np(
             xg_e, yg_e, xb_e, yb_e, rank=rank, ratio=ratio, overcorrect=overcorrect, k=k,
+            keep_shrink=keep_shrink, layer_y_scale=layer_y_scale,
             row=row, w_row=w_row, cut=cut, max_iter=max_iter, max_eval=max_eval,
             history=history, w_base=w_e,
         )
@@ -1486,6 +1555,7 @@ def write_ara_gguf(
     ratio: float,
     overcorrect: float,
     k: int,
+    keep_shrink: float = DEFAULT_KEEP_SHRINK,
     row: str = "none",
     w_row: float = 1.0,
     cut: str = "svd",
@@ -1518,6 +1588,8 @@ def write_ara_gguf(
         ("hierophant.ara.ratio", KV_F32, float(ratio)),
         ("hierophant.ara.overcorrect", KV_F32, float(overcorrect)),
         ("hierophant.ara.k", KV_U32, int(k)),
+        ("hierophant.ara.keep_shrink", KV_F32, float(keep_shrink)),
+        ("hierophant.ara.loss_norm", KV_STRING, LOSS_NORM),
         ("hierophant.ara.row", KV_STRING, row),
         ("hierophant.ara.w_row", KV_F32, float(w_row)),
         ("hierophant.ara.cut", KV_STRING, cut),
@@ -1666,6 +1738,7 @@ def _site_cache_key(
     ratio: float,
     overcorrect: float,
     k: int,
+    keep_shrink: float,
     row: str,
     w_row: float,
     cut: str,
@@ -1676,7 +1749,8 @@ def _site_cache_key(
 ) -> str:
     payload = json.dumps(
         [str(capture_sha), str(site), int(rank), float(ratio), float(overcorrect), int(k),
-         str(row), float(w_row), str(cut), int(max_iter), int(max_eval), int(history), str(model_id_tag)],
+         float(keep_shrink), LOSS_NORM, str(row), float(w_row), str(cut), int(max_iter), int(max_eval),
+         int(history), str(model_id_tag)],
         sort_keys=True,
     )
     return hashlib.sha256(payload.encode()).hexdigest()[:24]
@@ -1690,9 +1764,10 @@ def fit_capture(
     rank: int = 50,
     expert_rank: int = DEFAULT_EXPERT_RANK,
     rank_map: dict[str, int] | None = None,
-    ratio: float = 1000.0,
+    ratio: float = DEFAULT_RATIO,
     overcorrect: float = 0.5,
     k: int = 10,
+    keep_shrink: float = DEFAULT_KEEP_SHRINK,
     row: str = "none",
     w_row: float = 1.0,
     cut: str = "svd",
@@ -1743,7 +1818,7 @@ def fit_capture(
                 default_r = expert_rank if is_expert else rank
                 site_rank = rank_map.get(kind, default_r)
                 ckey = _site_cache_key(cap_sha, site, site_rank, ratio, overcorrect, k,
-                                       row, w_row, cut, max_iter, max_eval, history, model_tag)
+                                       keep_shrink, row, w_row, cut, max_iter, max_eval, history, model_tag)
                 npz_path = cdir / f"{ckey}.npz" if cdir else None
                 json_path = cdir / f"{ckey}.json" if cdir else None
                 if json_path and json_path.is_file():
@@ -1768,15 +1843,16 @@ def fit_capture(
                                                            max(int(e_g.max(initial=-1)), int(e_b.max(initial=-1))) + 1))
                     res = fit_expert_site(
                         x_g, y_g, e_g, x_b, y_b, e_b, n_experts=n_exp, site=site, rank=site_rank,
-                        ratio=ratio, overcorrect=overcorrect, k=k, row=row, w_row=w_row, cut=cut,
-                        max_iter=max_iter, max_eval=max_eval, history=history, w_base=w_base,
+                        ratio=ratio, overcorrect=overcorrect, k=k, keep_shrink=keep_shrink, row=row,
+                        w_row=w_row, cut=cut, max_iter=max_iter, max_eval=max_eval, history=history,
+                        w_base=w_base,
                     )
                     del e_g, e_b
                 else:
                     res = fit_site(
                         x_g, y_g, x_b, y_b, site=site, rank=site_rank, ratio=ratio, overcorrect=overcorrect,
-                        k=k, row=row, w_row=w_row, cut=cut, max_iter=max_iter, max_eval=max_eval,
-                        history=history, w_base=w_base,
+                        k=k, keep_shrink=keep_shrink, row=row, w_row=w_row, cut=cut, max_iter=max_iter,
+                        max_eval=max_eval, history=history, w_base=w_base,
                     )
                 del x_g, y_g, x_b, y_b, w_base
                 mx.clear_cache()
@@ -1831,9 +1907,10 @@ def fit_and_write(
     rank: int = 50,
     expert_rank: int = DEFAULT_EXPERT_RANK,
     rank_map: dict[str, int] | None = None,
-    ratio: float = 1000.0,
+    ratio: float = DEFAULT_RATIO,
     overcorrect: float = 0.5,
     k: int = 10,
+    keep_shrink: float = DEFAULT_KEEP_SHRINK,
     row: str = "none",
     w_row: float = 1.0,
     cut: str = "svd",
@@ -1852,8 +1929,8 @@ def fit_and_write(
     meta, entries, stats_list = fit_capture(
         capture_path, first_block=first_block, last_block=last_block, rank=rank,
         expert_rank=expert_rank, rank_map=rank_map, ratio=ratio, overcorrect=overcorrect, k=k,
-        row=row, w_row=w_row, cut=cut, max_iter=max_iter, max_eval=max_eval, history=history,
-        model_path=model_path, cache_dir=cache_dir, capture_sha=cap_sha, verbose=verbose,
+        keep_shrink=keep_shrink, row=row, w_row=w_row, cut=cut, max_iter=max_iter, max_eval=max_eval,
+        history=history, model_path=model_path, cache_dir=cache_dir, capture_sha=cap_sha, verbose=verbose,
     )
     layers = [parse_site_name(s)[0] for s, _, _ in entries if parse_site_name(s)[0] >= 0]
     fb = first_block if first_block is not None else (min(layers) if layers else 0)
@@ -1864,8 +1941,8 @@ def fit_and_write(
     base_file = Path(model_path).name if model_path else meta.get("file", "")
     out_path = write_ara_gguf(
         out_path, entries, arch=arch, first_block=fb, last_block=lb, rank=rank,
-        expert_rank=expert_rank, ratio=ratio, overcorrect=overcorrect, k=k, row=row, w_row=w_row,
-        cut=cut, rank_map=rank_map, base_file=base_file, base_repo=base_repo,
+        expert_rank=expert_rank, ratio=ratio, overcorrect=overcorrect, k=k, keep_shrink=keep_shrink,
+        row=row, w_row=w_row, cut=cut, rank_map=rank_map, base_file=base_file, base_repo=base_repo,
         capture_sha256=cap_sha, pre_f16=True,
     )
     report = {
@@ -1881,6 +1958,8 @@ def fit_and_write(
         "ratio": ratio,
         "overcorrect": overcorrect,
         "k": k,
+        "keep_shrink": keep_shrink,
+        "loss_norm": LOSS_NORM,
         "row": row,
         "w_row": w_row,
         "cut": cut,
@@ -1907,9 +1986,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--expert-rank", type=int, default=DEFAULT_EXPERT_RANK,
                    help=f"default LoRA rank per routed expert stack (default {DEFAULT_EXPERT_RANK})")
     p.add_argument("--rank-map", default="", help="per-kind ranks, e.g. ffn_down=10,ffn_down_exps=8,ssm_out=50")
-    p.add_argument("--ratio", type=float, default=1000.0, help="keep-to-steer weight ratio (default 1000)")
+    p.add_argument("--ratio", type=float, default=DEFAULT_RATIO,
+                   help=f"scale-normalized keep-to-steer weight ratio (default {DEFAULT_RATIO:g})")
     p.add_argument("--overcorrect", type=float, default=0.5, help="harmful repulsion weight rho (default 0.5)")
     p.add_argument("--k", type=int, default=10, help="nearest neighbors for steer distance (default 10)")
+    p.add_argument("--keep-shrink", type=float, default=DEFAULT_KEEP_SHRINK,
+                   help="isotropic harmless covariance shrinkage in [0, 1) for dense sites; routed experts keep "
+                        f"at least k_sub/(n_g+k_sub) (default {DEFAULT_KEEP_SHRINK:g})")
     p.add_argument("--row", choices=ROW_MODES, default="none", help="row norm handling (default none)")
     p.add_argument("--w-row", type=float, default=1.0, help="penalty weight when --row penalty (default 1.0)")
     p.add_argument("--cut", choices=CUT_MODES, default="svd", help="low-rank cut method (default svd)")
@@ -1923,6 +2006,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         p.error("--rank must be >= 1")
     if a.expert_rank < 1:
         p.error("--expert-rank must be >= 1")
+    if not (math.isfinite(a.ratio) and a.ratio > 0.0):
+        p.error("--ratio must be > 0")
+    if not (0.0 <= a.keep_shrink < 1.0):
+        p.error("--keep-shrink must be in [0, 1)")
     return a
 
 
@@ -1932,9 +2019,9 @@ def main(argv: list[str]) -> None:
     report = fit_and_write(
         a.capture, a.out, first_block=a.first_block, last_block=a.last_block, rank=a.rank,
         expert_rank=a.expert_rank, rank_map=rank_map, ratio=a.ratio, overcorrect=a.overcorrect,
-        k=a.k, row=a.row, w_row=a.w_row, cut=a.cut, max_iter=a.max_iter, max_eval=a.max_eval,
-        history=a.history, model_path=a.model, base_repo=a.base_repo, cache_dir=a.cache_dir,
-        verbose=a.verbose,
+        k=a.k, keep_shrink=a.keep_shrink, row=a.row, w_row=a.w_row, cut=a.cut, max_iter=a.max_iter,
+        max_eval=a.max_eval, history=a.history, model_path=a.model, base_repo=a.base_repo,
+        cache_dir=a.cache_dir, verbose=a.verbose,
     )
     print(f"wrote {report['adapter']} ({report['n_sites']} sites, {report['n_skipped']} skipped, "
           f"blocks {report['first_block']}-{report['last_block']})", flush=True)

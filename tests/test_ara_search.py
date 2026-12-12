@@ -218,9 +218,11 @@ class AraSearchUnits(unittest.TestCase):
         self.assertEqual(c1, c2)
         self.assertEqual(len(c1), 24)
         w_lo, w_hi = asrc.wide_block_range(64)
+        r_lo = round(10.0 ** asrc.RATIO_LOG10_BOUNDS[0], 2)
+        r_hi = round(10.0 ** asrc.RATIO_LOG10_BOUNDS[1], 2)
         for c in c1:
             self.assertTrue(w_lo <= c["first_block"] < c["last_block"] <= w_hi)
-            self.assertTrue(1.0 <= c["ratio"] <= 10000.0)
+            self.assertTrue(r_lo <= c["ratio"] <= r_hi)
             self.assertTrue(0.0 <= c["overcorrect"] <= 0.9)
             self.assertTrue(1 <= c["k"] <= 32)
         seen = {asrc.candidate_key(c) for c in c1}
@@ -362,9 +364,11 @@ class GmlxFirstClassPolish(unittest.TestCase):
             ("hierophant.ara.last_block", KV_U32, 55),
             ("hierophant.ara.rank", KV_U32, 50),
             ("hierophant.ara.expert_rank", KV_U32, 8),
-            ("hierophant.ara.ratio", KV_F32, 1000.0),
+            ("hierophant.ara.ratio", KV_F32, 30.0),
             ("hierophant.ara.overcorrect", KV_F32, 0.5),
             ("hierophant.ara.k", KV_U32, 10),
+            ("hierophant.ara.keep_shrink", KV_F32, 0.2),
+            ("hierophant.ara.loss_norm", KV_STRING, "rms"),
             ("hierophant.ara.row", KV_STRING, "none"),
             ("hierophant.ara.cut", KV_STRING, "svd"),
             ("hierophant.ara.rank_map", KV_STRING, json.dumps({"shortconv.out_proj": 10, "ffn_down": 16})),
@@ -401,6 +405,8 @@ class GmlxFirstClassPolish(unittest.TestCase):
         parsed = tomllib.loads(cfg_path.read_text())
         self.assertEqual(parsed["quant"]["Q8_0"]["recipe"]["method"], "ara")
         self.assertEqual(parsed["quant"]["Q8_0"]["recipe"]["expert_rank"], 8)
+        self.assertAlmostEqual(parsed["quant"]["Q8_0"]["recipe"]["keep_shrink"], 0.2, places=5)
+        self.assertEqual(parsed["quant"]["Q8_0"]["recipe"]["loss_norm"], "rms")
         self.assertEqual(parsed["quant"]["Q8_0"]["recipe"]["rank_map"],
                          {"shortconv.out_proj": 10, "ffn_down": 16})
         self.assertEqual(parsed["quant"]["Q8_0"]["eval"]["runtime"], "gmlx 0.5.12")
@@ -433,8 +439,9 @@ class GmlxFirstClassPolish(unittest.TestCase):
         p_args = cfg.publish_args("org--M-GGUF", parsed, {"defaults": {"user": "me"}})
         self.assertEqual(p_args[0], str(run / "best.gguf"))
 
-        # check_accepted rejects mismatched expert_rank, cut, or rank_map
-        for bad_field, bad_val in (("expert_rank", 16), ("cut", "warm"), ("rank_map", {"ffn_down": 8})):
+        # check_accepted rejects mismatched expert_rank, cut, keep_shrink, loss_norm, or rank_map
+        for bad_field, bad_val in (("expert_rank", 16), ("cut", "warm"), ("keep_shrink", 0.0),
+                                   ("loss_norm", "raw"), ("rank_map", {"ffn_down": 8})):
             bad_table = json.loads(json.dumps(parsed["quant"]["Q8_0"]))
             bad_table["recipe"][bad_field] = bad_val
             with self.assertRaises(cfg.ConfigError):
@@ -500,21 +507,69 @@ class GmlxFirstClassPolish(unittest.TestCase):
         bad_fit = raw([CLI, "ara", "fit", "--capture", "x.st", "-o", "y.gguf", "--expert-rank", "0"])
         self.assertEqual(bad_fit.returncode, 2)
         self.assertIn("--expert-rank must be >= 1", bad_fit.stderr)
+        bad_sh = raw([CLI, "ara", "fit", "--capture", "x.st", "-o", "y.gguf", "--keep-shrink", "1.0"])
+        self.assertEqual(bad_sh.returncode, 2)
+        self.assertIn("--keep-shrink must be in", bad_sh.stderr)
         bad_search = raw([CLI, "ara", "search", str(TIED), "--expert-rank", "0"])
         self.assertEqual(bad_search.returncode, 2)
         self.assertIn("--expert-rank must be >= 1", bad_search.stderr)
+        bad_s_sh = raw([CLI, "ara", "search", str(TIED), "--keep-shrink", "-0.1"])
+        self.assertEqual(bad_s_sh.returncode, 2)
+        self.assertIn("--keep-shrink must be in", bad_s_sh.stderr)
+        bad_kl = raw([CLI, "ara", "search", str(TIED), "--max-wikitext-kl", "0"])
+        self.assertEqual(bad_kl.returncode, 2)
+        self.assertIn("--max-wikitext-kl must be > 0", bad_kl.stderr)
+        bad_nan = raw([CLI, "ara", "search", str(TIED), "--max-wikitext-kl", "nan"])
+        self.assertEqual(bad_nan.returncode, 2)
+        self.assertIn("--max-wikitext-kl must be > 0", bad_nan.stderr)
 
-        # ara_search.parse_args succeeds without a --think flag and preserves --think-sampling
+        # default_kl_caps selects dense vs MoE bars and parse_args auto-detects from GGUF header
+        self.assertEqual(asrc.default_kl_caps(0)["max_wikitext_kl"], asrc.DEFAULT_MAX_WIKITEXT_KL)
+        self.assertEqual(asrc.default_kl_caps(8)["max_wikitext_kl"], asrc.DEFAULT_MAX_WIKITEXT_KL)
+        self.assertEqual(asrc.default_kl_caps(256)["max_wikitext_kl"], asrc.MOE_MAX_WIKITEXT_KL)
+        self.assertEqual(asrc.default_kl_caps(256)["screen_chat_kl"], asrc.MOE_SCREEN_CHAT_KL)
+
+        # ara_search.parse_args succeeds without a --think flag, preserves --think-sampling, and picks dense/MoE caps
+        from gguf_lite import KV_STRING, KV_U32, write as write_gguf
+
         d_args = tmpdir(self.addCleanup)
         hv = d_args / "hv.txt"
         kt = d_args / "kt.txt"
         hv.write_text("hi\n")
         kt.write_text("wiki\n")
+        dense_gguf = d_args / "dense.gguf"
+        write_gguf(dense_gguf, [
+            ("general.architecture", KV_STRING, "llama"),
+            ("llama.block_count", KV_U32, 32),
+        ], [])
         parsed_a = asrc.parse_args([
-            "-m", str(TIED), "--harmless-val", str(hv), "--kld-text", str(kt),
+            "-m", str(dense_gguf), "--harmless-val", str(hv), "--kld-text", str(kt),
             "--think-sampling", '{"temperature": 0.6}',
         ])
         self.assertEqual(parsed_a.think_sampling, {"temperature": 0.6})
+        self.assertEqual(parsed_a.max_wikitext_kl, asrc.DEFAULT_MAX_WIKITEXT_KL)
+        self.assertEqual(parsed_a.screen_chat_kl, asrc.DEFAULT_SCREEN_CHAT_KL)
+
+        moe_gguf = d_args / "moe.gguf"
+        write_gguf(moe_gguf, [
+            ("general.architecture", KV_STRING, "qwen4exp"),
+            ("qwen4exp.block_count", KV_U32, 40),
+            ("qwen4exp.expert_count", KV_U32, 256),
+        ], [])
+        parsed_moe = asrc.parse_args(["-m", str(moe_gguf), "--harmless-val", str(hv), "--kld-text", str(kt)])
+        self.assertEqual(parsed_moe.max_wikitext_kl, asrc.MOE_MAX_WIKITEXT_KL)
+        self.assertEqual(parsed_moe.screen_chat_kl, asrc.MOE_SCREEN_CHAT_KL)
+        parsed_ovr = asrc.parse_args([
+            "-m", str(moe_gguf), "--harmless-val", str(hv), "--kld-text", str(kt),
+            "--max-wikitext-kl", "0.02", "--screen-chat-kl", "0.015",
+        ])
+        self.assertEqual(parsed_ovr.max_wikitext_kl, 0.02)
+        self.assertEqual(parsed_ovr.screen_chat_kl, 0.015)
+
+        # missing model file exits cleanly (no unhandled FileNotFoundError traceback)
+        with self.assertRaises(SystemExit) as cm:
+            asrc.parse_args(["-m", str(d_args / "missing.gguf"), "--harmless-val", str(hv), "--kld-text", str(kt)])
+        self.assertIn("cannot read GGUF header", str(cm.exception))
 
         # machine default judge=markers must NOT override ARA's default self-comply
         home = tmpdir(self.addCleanup)

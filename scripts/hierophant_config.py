@@ -327,6 +327,14 @@ def check_accepted(best, table):
             sw, rw = float(sa.get("w_row", 1.0)), float(ra.get("w_row", 1.0))
             if abs(sw - rw) > WEIGHT_MATCH:
                 raise ConfigError(f"{best} has w_row {sw:g}, not the accepted {rw:g}")
+        if "keep_shrink" in sa or "keep_shrink" in ra:
+            sk, rk = float(sa.get("keep_shrink", 0.0)), float(ra.get("keep_shrink", 0.0))
+            if abs(sk - rk) > WEIGHT_MATCH:
+                raise ConfigError(f"{best} has keep_shrink {sk:g}, not the accepted {rk:g}")
+        if "loss_norm" in sa or "loss_norm" in ra:
+            if sa.get("loss_norm") != ra.get("loss_norm"):
+                raise ConfigError(f"{best} has loss_norm {sa.get('loss_norm')!r}, "
+                                  f"not the accepted {ra.get('loss_norm')!r}")
         scale = side.get("scale", 1.0)
         if abs(scale - table.get("scale", scale)) > WEIGHT_MATCH:
             raise ConfigError(f"{best} has scale {scale:g}, not the accepted {table['scale']:g}: "
@@ -447,6 +455,10 @@ def quant_section(quant, side, think=None):
             extra_r += f', cut = "{cut}"'
         if "expert_rank" in a:
             extra_r += f", expert_rank = {a['expert_rank']}"
+        if "keep_shrink" in a:
+            extra_r += f", keep_shrink = {a['keep_shrink']:g}"
+        if "loss_norm" in a:
+            extra_r += f', loss_norm = "{a["loss_norm"]}"'
         if row == "penalty" and "w_row" in a:
             extra_r += f", w_row = {a['w_row']:g}"
         if a.get("rank_map"):

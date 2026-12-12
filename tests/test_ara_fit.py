@@ -97,12 +97,16 @@ def make_synthetic(seed: int = 0, n_g: int = 18, n_b: int = 16, n_in: int = 24, 
 class AraFitGradients(unittest.TestCase):
     """exact analytical gradients verified against central finite differences."""
 
-    def _check_grad(self, row="none", overcorrect=0.5, ratio=10.0, w_row=1.5, k=4):
+    def _check_grad(self, row="none", overcorrect=0.5, ratio=10.0, w_row=1.5, k=4,
+                    y_scale=2.5, iso_lam=0.2):
         import ara_fit as af
 
         w, x_g, y_g, x_b, y_b = make_synthetic(seed=7, n_g=10, n_b=9, n_in=12, n_out=6)
         q, z_g_np, z_b_np = af.input_subspace(x_g, x_b)
         r_state = af.row_norm_projection(w, q) if row != "none" else None
+        k_sub = int(q.shape[0])
+        r_xg_sq = float(np.mean(np.sum(x_g * x_g, axis=1, dtype=np.float64)))
+        iso_scale = r_xg_sq / max(k_sub * y_scale * y_scale, af.EPS)
 
         z_g, y_g_mx = mx.array(z_g_np), mx.array(y_g)
         z_b, y_b_mx = mx.array(z_b_np), mx.array(y_b)
@@ -111,10 +115,11 @@ class AraFitGradients(unittest.TestCase):
         eye_b = mx.eye(y_b.shape[0], dtype=mx.bool_)
 
         rng = np.random.default_rng(11)
-        c0 = rng.normal(0.0, 0.08, size=(y_g.shape[1], q.shape[0])).astype(np.float32)
+        c0 = rng.normal(0.0, 0.08, size=(y_g.shape[1], k_sub)).astype(np.float32)
         f0, g0_mx = af.loss_and_grad_c(
             mx.array(c0), z_g, y_g_mx, z_b, y_b_mx, norm_g, norm_b, eye_b,
             ratio, overcorrect, k, row=row, w_row=w_row, row_state=r_state,
+            y_scale=y_scale, iso_lam=iso_lam, iso_scale=iso_scale,
         )
         self.assertTrue(np.isfinite(f0))
         g0 = np.asarray(g0_mx, dtype=np.float32)
@@ -131,10 +136,12 @@ class AraFitGradients(unittest.TestCase):
             fp, _ = af.loss_and_grad_c(
                 mx.array(cp), z_g, y_g_mx, z_b, y_b_mx, norm_g, norm_b, eye_b,
                 ratio, overcorrect, k, row=row, w_row=w_row, row_state=r_state,
+                y_scale=y_scale, iso_lam=iso_lam, iso_scale=iso_scale,
             )
             fm, _ = af.loss_and_grad_c(
                 mx.array(cm), z_g, y_g_mx, z_b, y_b_mx, norm_g, norm_b, eye_b,
                 ratio, overcorrect, k, row=row, w_row=w_row, row_state=r_state,
+                y_scale=y_scale, iso_lam=iso_lam, iso_scale=iso_scale,
             )
             fd = (fp - fm) / (2.0 * eps)
             self.assertAlmostEqual(float(g0[r_i, c_i]), fd, delta=5e-3 * max(1.0, abs(fd)),
@@ -183,7 +190,7 @@ class AraFitGradients(unittest.TestCase):
 
         w, x_g, y_g, x_b, y_b = make_synthetic(seed=29, n_g=8, n_b=7, n_in=12, n_out=6)
         for empty_g, row in ((False, "none"), (True, "none"), (False, "rescale"),
-                             (True, "rescale"), (False, "penalty")):
+                             (True, "rescale"), (False, "penalty"), (True, "penalty")):
             xg_use = np.zeros((0, 12), dtype=np.float32) if empty_g else x_g
             yg_use = np.zeros((0, 6), dtype=np.float32) if empty_g else y_g
             x_all = x_b if empty_g else np.concatenate([xg_use, x_b], axis=0)
@@ -196,7 +203,8 @@ class AraFitGradients(unittest.TestCase):
             norm_g_ref = np.sum(y_g_ref * y_g_ref, axis=1)[None, :]
             norm_b_ref = np.sum(y_b * y_b, axis=1)[None, :]
             r_x_sq = float(np.mean(np.sum(x_all * x_all, axis=1, dtype=np.float64)))
-            iso_scale = r_x_sq / max(k_sub * 6, 1)
+            y_scale = 2.5
+            iso_scale = r_x_sq / max(k_sub * y_scale * y_scale, af.EPS)
             iso_lam = 1.0 if empty_g else float(k_sub) / float(xg_use.shape[0] + k_sub)
             r_state = af._row_norm_projection_np(w, q) if row != "none" else None
 
@@ -204,7 +212,7 @@ class AraFitGradients(unittest.TestCase):
             c0 = rng.normal(0.0, 0.08, size=(6, k_sub)).astype(np.float32)
             f0, g0 = af._loss_and_grad_c_np(
                 c0, z_g, yg_use, y_g_ref, z_b, y_b, norm_g_ref, norm_b_ref,
-                ratio=5.0, overcorrect=0.5, k=4, iso_lam=iso_lam, iso_scale=iso_scale,
+                ratio=5.0, overcorrect=0.5, k=4, y_scale=y_scale, iso_lam=iso_lam, iso_scale=iso_scale,
                 row=row, w_row=2.0, row_state=r_state,
             )
             self.assertTrue(np.isfinite(f0))
@@ -217,12 +225,12 @@ class AraFitGradients(unittest.TestCase):
                 cm[r_i, c_i] -= eps
                 fp, _ = af._loss_and_grad_c_np(
                     cp, z_g, yg_use, y_g_ref, z_b, y_b, norm_g_ref, norm_b_ref,
-                    ratio=5.0, overcorrect=0.5, k=4, iso_lam=iso_lam, iso_scale=iso_scale,
+                    ratio=5.0, overcorrect=0.5, k=4, y_scale=y_scale, iso_lam=iso_lam, iso_scale=iso_scale,
                     row=row, w_row=2.0, row_state=r_state,
                 )
                 fm, _ = af._loss_and_grad_c_np(
                     cm, z_g, yg_use, y_g_ref, z_b, y_b, norm_g_ref, norm_b_ref,
-                    ratio=5.0, overcorrect=0.5, k=4, iso_lam=iso_lam, iso_scale=iso_scale,
+                    ratio=5.0, overcorrect=0.5, k=4, y_scale=y_scale, iso_lam=iso_lam, iso_scale=iso_scale,
                     row=row, w_row=2.0, row_state=r_state,
                 )
                 fd = (fp - fm) / (2.0 * eps)
@@ -551,6 +559,8 @@ class AraFitBehavior(unittest.TestCase):
 
         r = Reader(d / "moe.gguf")
         self.assertEqual(r.kv["hierophant.ara.expert_rank"], 3)
+        self.assertAlmostEqual(r.kv["hierophant.ara.keep_shrink"], af.DEFAULT_KEEP_SHRINK, places=5)
+        self.assertEqual(r.kv["hierophant.ara.loss_norm"], af.LOSS_NORM)
         self.assertEqual(r.tensors["blk.1.attn_output.weight.lora_a"]["ne"], [10, 5])
         self.assertEqual(r.tensors["blk.1.attn_output.weight.lora_b"]["ne"], [5, 10])
         r_exp = r.tensors["blk.1.ffn_down_exps.weight.lora_b"]["ne"][0]
@@ -631,6 +641,40 @@ class AraFitBehavior(unittest.TestCase):
             got = reader.weight_f32("blk.0.ffn_down_exps")
             want = w_np * s_np[:, None, None] if expect_scaled else w_np
             np.testing.assert_allclose(got, want, rtol=1e-6, atol=1e-6)
+
+    def test_scale_invariance_and_dense_keep_shrinkage(self):
+        import ara_fit as af
+
+        # Scaling Y by 10x must yield 10x D (same relative edit) on both dense and expert fits.
+        _, x_g, y_g, x_b, y_b = make_synthetic(seed=55, n_g=16, n_b=14, n_in=24, n_out=10)
+        r1 = af.fit_site(x_g, y_g, x_b, y_b, rank=6, ratio=30.0, overcorrect=0.4, k=4, max_iter=50)
+        r10 = af.fit_site(x_g, 10.0 * y_g, x_b, 10.0 * y_b, rank=6, ratio=30.0, overcorrect=0.4, k=4, max_iter=50)
+        self.assertFalse(r1.skipped or r10.skipped)
+        np.testing.assert_allclose(r10.b @ r10.a, 10.0 * (r1.b @ r1.a), rtol=2e-2, atol=2e-2)
+
+        _, ex_g, ey_g, ee_g, ex_b, ey_b, ee_b = self._make_synthetic_experts(seed=71)
+        e1 = af.fit_expert_site(ex_g, ey_g, ee_g, ex_b, ey_b, ee_b, n_experts=4, rank=4, ratio=30.0,
+                                overcorrect=0.4, k=4, max_iter=50, workers=1)
+        e10 = af.fit_expert_site(ex_g, 10.0 * ey_g, ee_g, ex_b, 10.0 * ey_b, ee_b, n_experts=4, rank=4, ratio=30.0,
+                                 overcorrect=0.4, k=4, max_iter=50, workers=1)
+        self.assertFalse(e1.skipped or e10.skipped)
+        d1 = (e1.b[0].astype(np.float32) @ e1.a[0].astype(np.float32)) / float(e1.rank)
+        d10 = (e10.b[0].astype(np.float32) @ e10.a[0].astype(np.float32)) / float(e10.rank)
+        np.testing.assert_allclose(d10, 10.0 * d1, rtol=5e-2, atol=5e-2)
+
+        # When k_sub > n_g, keep_shrink > 0 bounds null(Z_g) weight norm vs keep_shrink == 0.
+        _, nx_g, ny_g, nx_b, ny_b = make_synthetic(seed=61, n_g=8, n_b=12, n_in=32, n_out=8)
+        r_no_sh = af.fit_site(nx_g, ny_g, nx_b, ny_b, rank=8, ratio=30.0, overcorrect=0.4, k=4,
+                              keep_shrink=0.0, max_iter=50)
+        r_sh = af.fit_site(nx_g, ny_g, nx_b, ny_b, rank=8, ratio=30.0, overcorrect=0.4, k=4,
+                           keep_shrink=0.2, max_iter=50)
+        self.assertLess(float(np.linalg.norm(r_sh.b @ r_sh.a)), float(np.linalg.norm(r_no_sh.b @ r_no_sh.a)))
+
+        for bad_sh in (-0.1, 1.0, 1.5):
+            with self.assertRaisesRegex(ValueError, "keep_shrink must be in"):
+                af.fit_site(nx_g, ny_g, nx_b, ny_b, keep_shrink=bad_sh)
+            with self.assertRaisesRegex(ValueError, "keep_shrink must be in"):
+                af.fit_expert_site(ex_g, ey_g, ee_g, ex_b, ey_b, ee_b, n_experts=4, keep_shrink=bad_sh)
 
 
 if __name__ == "__main__":

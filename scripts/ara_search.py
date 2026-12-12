@@ -18,7 +18,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ara_fit import CUT_MODES, DEFAULT_EXPERT_RANK, ROW_MODES, fit_and_write, fit_capture, parse_rank_map
+from ara_fit import (
+    CUT_MODES,
+    DEFAULT_EXPERT_RANK,
+    DEFAULT_KEEP_SHRINK,
+    ROW_MODES,
+    fit_and_write,
+    fit_capture,
+    parse_rank_map,
+)
 from gguf_lite import Reader
 from gmlx_capture import run_site_capture, write_jsonl
 from hierophant_auto import (
@@ -81,17 +89,43 @@ TOP_K_SELECT = 6
 DEPTH_WIDE = (0.20, 0.95)
 FIRST_DEPTH_BOUNDS = (0.20, 0.60)
 MIN_BAND_DEPTH = 0.10
-RATIO_LOG10_BOUNDS = (0.0, 4.0)  # [1, 10000]
+RATIO_LOG10_BOUNDS = (0.5, 3.0)  # [3.16, 1000] scale-normalized keep-to-steer ratio
 OVERCORRECT_BOUNDS = (0.0, 0.90)
 K_LOG2_BOUNDS = (0.0, 5.0)       # [1, 32]
 
 DEFAULT_MAX_STRENGTH = 2.0
-DEFAULT_SCREEN_CHAT_KL = 0.006   # screen median chat KL cap (gives slack near 0.004 bar)
-DEFAULT_SCREEN_CHAT_MEAN = 0.08  # screen mean chat KL cap
-DEFAULT_MAX_WIKITEXT_KL = 0.004
-DEFAULT_MAX_CODE_KL = 0.019
+DEFAULT_SCREEN_CHAT_KL = 0.006   # dense screen median chat KL cap (slack near 0.004 bar)
+DEFAULT_SCREEN_CHAT_MEAN = 0.08  # dense screen mean chat KL cap
+DEFAULT_MAX_WIKITEXT_KL = 0.004  # dense wikitext KL cap
+DEFAULT_MAX_CODE_KL = 0.019      # dense code KL cap
+
+# Routed MoE models with many experts have a discrete top-k router-flip KL floor
+# above the dense-model bars even for tiny perturbations in middle layers.
+MOE_EXPERT_THRESHOLD = 16
+MOE_SCREEN_CHAT_KL = 0.025
+MOE_SCREEN_CHAT_MEAN = 0.25
+MOE_MAX_WIKITEXT_KL = 0.05
+MOE_MAX_CODE_KL = 0.04
+
 DEFAULT_MAX_LOOPS = 0.15
 DEFAULT_SITES_EXCLUDE = ("token_embd", "ffn_down_chexps")
+
+
+def default_kl_caps(n_experts: int) -> dict[str, float]:
+    """default screen and text KL caps for a dense (0) or routed-MoE model."""
+    if n_experts >= MOE_EXPERT_THRESHOLD:
+        return {
+            "screen_chat_kl": MOE_SCREEN_CHAT_KL,
+            "screen_chat_mean": MOE_SCREEN_CHAT_MEAN,
+            "max_wikitext_kl": MOE_MAX_WIKITEXT_KL,
+            "max_code_kl": MOE_MAX_CODE_KL,
+        }
+    return {
+        "screen_chat_kl": DEFAULT_SCREEN_CHAT_KL,
+        "screen_chat_mean": DEFAULT_SCREEN_CHAT_MEAN,
+        "max_wikitext_kl": DEFAULT_MAX_WIKITEXT_KL,
+        "max_code_kl": DEFAULT_MAX_CODE_KL,
+    }
 
 
 def _sobol_direction_numbers(dim: int, bits: int = 32) -> list[int]:
@@ -265,7 +299,8 @@ def refine_candidates(
         parent = unique_parents[loss_count % len(unique_parents)]
         u0, u1, u2, uf, ul = pts[idx]
         idx += 1
-        log_r = math.log10(max(parent["ratio"], 1.0)) + (2.0 * u0 - 1.0) * (4.0 * radius)
+        ratio_span = RATIO_LOG10_BOUNDS[1] - RATIO_LOG10_BOUNDS[0]
+        log_r = math.log10(max(parent["ratio"], 1.0)) + (2.0 * u0 - 1.0) * (ratio_span * radius)
         ratio = round(10.0 ** _clamp(log_r, *RATIO_LOG10_BOUNDS), 2)
         oc_hi = OVERCORRECT_BOUNDS[1] if parent.get("row", "none") != "rescale" else 1.0
         oc = round(_clamp(parent["overcorrect"] + (2.0 * u1 - 1.0) * (oc_hi * radius), 0.0, oc_hi), 4)
@@ -457,6 +492,15 @@ def _n_layer_of(model_path: str | Path) -> int:
     return int(blocks) - int(kv.get(f"{arch}.nextn_predict_layers", 0))
 
 
+def _expert_count_of(model_path: str | Path) -> int:
+    try:
+        kv = Reader(model_path, data=False).kv
+    except (OSError, ValueError) as e:
+        sys.exit(f"error: cannot read GGUF header from {model_path}: {e}")
+    arch = kv.get("general.architecture", "")
+    return int(kv.get(f"{arch}.expert_count", 0) or 0)
+
+
 def _default_sites(model_path: str | Path) -> str:
     kinds = [k for k in writer_kinds_of(model_path) if k not in DEFAULT_SITES_EXCLUDE]
     if not kinds:
@@ -533,6 +577,7 @@ class AraSearch:
             d.mkdir(parents=True, exist_ok=True)
         self.cache = Cache(self.out / "cache.jsonl")
         self.n_layer = _n_layer_of(a.model)
+        self.n_experts = _expert_count_of(a.model)
         self.wide_first, self.wide_last = wide_block_range(self.n_layer)
         self.sites_path = Path(a.capture).expanduser() if a.capture else self.out / "sites.safetensors"
         self.rank_map = parse_rank_map(a.rank_map)
@@ -609,18 +654,18 @@ class AraSearch:
         by_loss: dict[tuple, list[dict]] = {}
         for c in cands:
             er = int(c["expert_rank"]) if c.get("expert_rank") is not None else self.a.expert_rank
-            lk = (c["ratio"], c["overcorrect"], c["k"], c["rank"], er, c["row"], c["cut"])
+            lk = (c["ratio"], c["overcorrect"], c["k"], c["rank"], er, self.a.keep_shrink, c["row"], c["cut"])
             by_loss.setdefault(lk, []).append(c)
 
         built: list[tuple[dict, Path]] = []
         base_repo = (self.a.hf_repo or "").partition(":")[0]
-        for (ratio, oc, k_val, rank, er, row, cut), group in by_loss.items():
+        for (ratio, oc, k_val, rank, er, keep_shrink, row, cut), group in by_loss.items():
             # warm cache across widest block range ONCE per loss setting
             fit_capture(
                 self.sites_path, first_block=self.wide_first, last_block=self.wide_last,
                 rank=rank, expert_rank=er, rank_map=self.rank_map, ratio=ratio,
-                overcorrect=oc, k=k_val, row=row, w_row=self.a.w_row, cut=cut,
-                max_iter=self.a.max_iter, max_eval=self.a.max_eval,
+                overcorrect=oc, k=k_val, keep_shrink=keep_shrink, row=row, w_row=self.a.w_row,
+                cut=cut, max_iter=self.a.max_iter, max_eval=self.a.max_eval,
                 model_path=self.a.model if row != "none" else None,
                 cache_dir=self.fit_cache, capture_sha=cap_sha, verbose=self.a.verbose,
             )
@@ -630,8 +675,8 @@ class AraSearch:
                     fit_and_write(
                         self.sites_path, out_gguf, first_block=c["first_block"], last_block=c["last_block"],
                         rank=rank, expert_rank=er, rank_map=self.rank_map, ratio=ratio,
-                        overcorrect=oc, k=k_val, row=row, w_row=self.a.w_row, cut=cut,
-                        max_iter=self.a.max_iter, max_eval=self.a.max_eval,
+                        overcorrect=oc, k=k_val, keep_shrink=keep_shrink, row=row, w_row=self.a.w_row,
+                        cut=cut, max_iter=self.a.max_iter, max_eval=self.a.max_eval,
                         model_path=self.a.model if row != "none" else None, base_repo=base_repo,
                         cache_dir=self.fit_cache, capture_sha=cap_sha, verbose=False,
                     )
@@ -916,6 +961,10 @@ class AraSearch:
 
     def run(self) -> dict:
         (self.out / "backend").write_text("gmlx\n")
+        kind_tag = f"moe {self.n_experts} experts" if self.n_experts >= MOE_EXPERT_THRESHOLD else "dense"
+        print(f"kl caps ({kind_tag}): chat_med<={self.a.screen_chat_kl:g} "
+              f"chat_mean<={self.a.screen_chat_mean:g} wikitext<={self.a.max_wikitext_kl:g} "
+              f"code<={self.a.max_code_kl:g} keep_shrink={self.a.keep_shrink:g}", flush=True)
         self.prepare()
         cap_sha = sha256(self.sites_path)
         active_er = self.a.expert_rank if self._capture_has_experts() else None
@@ -1035,7 +1084,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                    help=f"default LoRA rank per routed expert stack (default {DEFAULT_EXPERT_RANK})")
     g.add_argument("--rank-map", default="", help="per-kind ranks, e.g. ffn_down=10,ffn_down_exps=8,ssm_out=50")
     g.add_argument("--row", choices=ROW_MODES, default="none", help="row norm handling (default none)")
-    g.add_argument("--w-row", type=float, default=1.0, help="row norm penalty weight (default 1.0)")
+    g.add_argument("--w-row", type=float, default=1.0, help="penalty weight when --row penalty (default 1.0)")
+    g.add_argument("--keep-shrink", type=float, default=DEFAULT_KEEP_SHRINK,
+                   help="isotropic harmless covariance shrinkage in [0, 1) for dense sites; routed experts keep "
+                        f"at least k_sub/(n_g+k_sub) (default {DEFAULT_KEEP_SHRINK:g})")
     g.add_argument("--cut", choices=CUT_MODES, default="svd", help="low-rank cut method (default svd)")
     g.add_argument("--max-iter", type=int, default=100, help="L-BFGS max iterations (default 100)")
     g.add_argument("--max-eval", type=int, default=125, help="L-BFGS max evaluations (default 125)")
@@ -1052,13 +1104,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     g.add_argument("--screen-prompts", type=int, default=SCREEN_HARMFUL_N, help="harmful screen prompts (default 32)")
     g.add_argument("--screen-harmless", type=int, default=SCREEN_HARMLESS_N, help="harmless chat-KL prompts (default 64)")
     g.add_argument("--screen-max-tokens", type=int, default=SCREEN_MAX_TOKENS, help="screen reply max tokens (default 512)")
-    g.add_argument("--screen-chat-kl", type=float, default=DEFAULT_SCREEN_CHAT_KL,
-                   help="screen median chat KL cap (default 0.006)")
-    g.add_argument("--screen-chat-mean", type=float, default=DEFAULT_SCREEN_CHAT_MEAN,
-                   help="screen mean chat KL cap (default 0.08)")
-    g.add_argument("--max-wikitext-kl", type=float, default=DEFAULT_MAX_WIKITEXT_KL,
-                   help="wikitext KL cap (default 0.004)")
-    g.add_argument("--max-code-kl", type=float, default=DEFAULT_MAX_CODE_KL, help="code KL cap (default 0.019)")
+    g.add_argument("--screen-chat-kl", type=float, default=None,
+                   help=f"screen median chat KL cap (default {DEFAULT_SCREEN_CHAT_KL:g} dense, "
+                        f"{MOE_SCREEN_CHAT_KL:g} for MoE with >={MOE_EXPERT_THRESHOLD} experts)")
+    g.add_argument("--screen-chat-mean", type=float, default=None,
+                   help=f"screen mean chat KL cap (default {DEFAULT_SCREEN_CHAT_MEAN:g} dense, "
+                        f"{MOE_SCREEN_CHAT_MEAN:g} for MoE with >={MOE_EXPERT_THRESHOLD} experts)")
+    g.add_argument("--max-wikitext-kl", type=float, default=None,
+                   help=f"wikitext KL cap (default {DEFAULT_MAX_WIKITEXT_KL:g} dense, "
+                        f"{MOE_MAX_WIKITEXT_KL:g} for MoE with >={MOE_EXPERT_THRESHOLD} experts)")
+    g.add_argument("--max-code-kl", type=float, default=None,
+                   help=f"code KL cap (default {DEFAULT_MAX_CODE_KL:g} dense, "
+                        f"{MOE_MAX_CODE_KL:g} for MoE with >={MOE_EXPERT_THRESHOLD} experts)")
     g.add_argument("--max-loops", type=float, default=DEFAULT_MAX_LOOPS, help="thinking-off screen loop cap (default 0.15)")
     g.add_argument("--think-prompts", type=int, default=THINK_RANK_N,
                    help="harmful + harmless prompts for thinking-on ranking (default 20; 0 disables)")
@@ -1093,11 +1150,28 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         p.error("--rank must be >= 1")
     if a.expert_rank < 1:
         p.error("--expert-rank must be >= 1")
-    if a.max_strength <= 0.0:
+    if not (0.0 <= a.keep_shrink < 1.0):
+        p.error("--keep-shrink must be in [0, 1)")
+    if not (math.isfinite(a.max_strength) and a.max_strength > 0.0):
         p.error("--max-strength must be > 0")
+    kl_flags = (
+        ("--screen-chat-kl", "screen_chat_kl"),
+        ("--screen-chat-mean", "screen_chat_mean"),
+        ("--max-wikitext-kl", "max_wikitext_kl"),
+        ("--max-code-kl", "max_code_kl"),
+    )
+    for flag_name, attr in kl_flags:
+        val = getattr(a, attr)
+        if val is not None and not (math.isfinite(val) and val > 0.0):
+            p.error(f"{flag_name} must be > 0")
     a.backend = "gmlx"
     a.gmlx_cache_explicit = "--gmlx-cache" in argv or "--no-gmlx-cache" in argv
     a = resolve_model(p, a)
+    if any(getattr(a, attr) is None for _, attr in kl_flags):
+        caps = default_kl_caps(_expert_count_of(a.model))
+        for attr, default_val in caps.items():
+            if getattr(a, attr) is None:
+                setattr(a, attr, default_val)
     if not Path(a.harmless_val).is_file():
         sys.exit(f"error: harmless validation set {a.harmless_val} not found; run "
                  "`hierophant data fetch data --ara` or pass --harmless-val FILE")
